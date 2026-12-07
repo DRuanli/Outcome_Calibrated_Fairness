@@ -1,114 +1,100 @@
 #!/usr/bin/env python3
 """
-Download BRFSS 2024 raw data from CDC.
+Download a BRFSS LLCP XPT release from CDC and record provenance.
 
-Downloads the SAS Transport (XPT) format file, which is the official
-public BRFSS 2024 dataset (N = 457,670 records, 345 variables).
+Writes ``DATA_DIR/LLCP{year}.XPT`` and appends an entry (URL, UTC
+download date, file size, SHA-256) to ``DATA_DIR/download_log.json``.
+The download date is the data access date reported in the manuscript.
+
+If cdc.gov cannot be reached from the machine, download the zip in a
+browser from https://www.cdc.gov/brfss/annual_data/annual_{year}.html,
+place it at ``DATA_DIR/LLCP{year}XPT.zip`` and re-run: the script then
+only extracts and logs it (``"source": "manual"``).
 
 Usage:
-    python 01_download_brfss.py [--data-dir DATA_DIR]
-
-After successful run, data will be in:
-    DATA_DIR/LLCP2024.XPT      (raw XPT, ~700 MB unzipped)
-    DATA_DIR/LLCP2024XPT.zip   (downloaded zip, 64 MB)
-
-If you have trouble downloading from the CDC, alternative sources:
-    - Kaggle: https://www.kaggle.com/datasets/rudritarahman/cdc-brfss-survey-data-2024
-    - OSF mirror (older years only): https://osf.io/6rxf4
+    python 01_download_brfss.py --year 2024 --data-dir ./data
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlretrieve, urlopen
-from urllib.error import URLError
+from urllib.request import Request, urlopen
 
-BRFSS_2024_URL = "https://www.cdc.gov/brfss/annual_data/2024/files/LLCP2024XPT.zip"
-BRFSS_2024_ZIP_NAME = "LLCP2024XPT.zip"
-BRFSS_2024_XPT_NAME = "LLCP2024.XPT"
-EXPECTED_ZIP_SIZE_MB = 60
+URL = "https://www.cdc.gov/brfss/annual_data/{y}/files/LLCP{y}XPT.zip"
 
 
-def download_with_progress(url: str, dest: Path) -> None:
-    def reporthook(blocknum, blocksize, totalsize):
-        downloaded = blocknum * blocksize
-        if totalsize > 0:
-            pct = min(100.0, downloaded * 100.0 / totalsize)
-            mb_down = downloaded / 1e6
-            mb_total = totalsize / 1e6
-            sys.stdout.write(
-                f"\r  Downloaded {mb_down:6.1f} / {mb_total:6.1f} MB ({pct:5.1f}%)"
-            )
-            sys.stdout.flush()
-    urlretrieve(url, str(dest), reporthook)
-    sys.stdout.write("\n")
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def check_url(url: str) -> bool:
-    try:
-        with urlopen(url, timeout=15) as resp:
-            return resp.status == 200
-    except (URLError, Exception):
-        return False
+def log_entry(data_dir: Path, entry: dict) -> None:
+    log = data_dir / "download_log.json"
+    items = json.loads(log.read_text()) if log.exists() else []
+    items.append(entry)
+    log.write_text(json.dumps(items, indent=2))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", default="./data")
-    parser.add_argument("--force", action="store_true")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--year", type=int, default=2024)
+    ap.add_argument("--data-dir", default="./data")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = data_dir / BRFSS_2024_ZIP_NAME
-    xpt_path = data_dir / BRFSS_2024_XPT_NAME
+    url = URL.format(y=args.year)
+    zip_path = data_dir / f"LLCP{args.year}XPT.zip"
+    xpt_path = data_dir / f"LLCP{args.year}.XPT"
 
-    if xpt_path.exists() and not args.force:
-        size_mb = xpt_path.stat().st_size / 1e6
-        print(f"✓ XPT already exists: {xpt_path} ({size_mb:.1f} MB)")
-        return 0
-
-    print(f"Target URL: {BRFSS_2024_URL}")
-    print(f"Destination: {zip_path}")
-
-    if not zip_path.exists() or args.force:
-        if not check_url(BRFSS_2024_URL):
-            print(f"\nERROR: Cannot reach CDC URL {BRFSS_2024_URL}")
-            print(f"Workaround: download manually to {zip_path}, then re-run with --force.")
-            return 1
-        print("Downloading BRFSS 2024 (~60 MB)...")
+    source = "manual"
+    if args.force or not zip_path.exists():
+        print(f"Downloading {url}")
         try:
-            download_with_progress(BRFSS_2024_URL, zip_path)
-        except Exception as exc:
-            print(f"\nDownload failed: {exc}")
+            req = Request(url, headers={"User-Agent": "Mozilla/5.0 (research download)"})
+            with urlopen(req, timeout=600) as resp, open(zip_path, "wb") as out:
+                while chunk := resp.read(1 << 20):
+                    out.write(chunk)
+            source = "script"
+        except Exception as exc:  # noqa: BLE001
+            print(f"ERROR: download failed ({exc}).\n"
+                  f"Download manually from the CDC page and save as {zip_path}.")
             return 1
 
-    print(f"\nExtracting {zip_path}...")
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        names = zf.namelist()
-        print(f"  Contents: {names}")
-        for name in names:
-            clean_name = name.strip()
-            if not clean_name.upper().endswith((".XPT", ".SAS")):
-                continue
-            target = data_dir / clean_name
-            with zf.open(name) as src, open(target, "wb") as dst:
-                dst.write(src.read())
-            print(f"  Extracted: {name!r} -> {target.name}")
+    with zipfile.ZipFile(zip_path) as zf:
+        members = [n for n in zf.namelist() if n.strip().upper().endswith(".XPT")]
+        if len(members) != 1:
+            print(f"ERROR: expected one XPT in {zip_path}, found {members}")
+            return 1
+        with zf.open(members[0]) as src, open(xpt_path, "wb") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
 
-    candidates = [p for p in data_dir.iterdir()
-                  if p.is_file() and p.name.strip().upper().endswith(".XPT")]
-    if not candidates:
-        print("ERROR: No .XPT file found.")
-        return 1
-    actual_xpt = candidates[0]
-    if actual_xpt.name != BRFSS_2024_XPT_NAME:
-        actual_xpt.rename(data_dir / BRFSS_2024_XPT_NAME)
-    size_mb = xpt_path.stat().st_size / 1e6
-    print(f"\n✓ Done. {xpt_path} ({size_mb:.1f} MB)")
+    entry = {
+        "dataset": f"BRFSS {args.year} LLCP",
+        "url": url,
+        "source": source,
+        # manual download: the zip's modification time is the access date
+        "accessed_utc": (
+            datetime.now(timezone.utc) if source == "script"
+            else datetime.fromtimestamp(zip_path.stat().st_mtime, timezone.utc)
+        ).strftime("%Y-%m-%d"),
+        "zip_bytes": zip_path.stat().st_size,
+        "zip_sha256": sha256(zip_path),
+    }
+    log_entry(data_dir, entry)
+    print(json.dumps(entry, indent=2))
+    print(f"Extracted {xpt_path}")
     return 0
 
 

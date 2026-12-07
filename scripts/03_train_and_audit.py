@@ -1,201 +1,44 @@
 #!/usr/bin/env python3
 """
-Main experiment: train 4 ML baselines on BRFSS 2024, apply 5 fairness
-conditions (Unmitigated, DP, EO, Calibration, OCF), report fairness
-and accuracy metrics across race/ethnicity subgroups.
+Main experiment (Tables 2-3): nested cross-fitted audit of five
+post-processing conditions on four classifiers.
 
-This is the cross-validation pipeline producing the headline
-``all_metrics.csv``, ``summary.csv``, and ``headline_table.csv`` files
-reported in Section 5 of the paper. For bootstrap CIs, use
-``04_bootstrap_audit.py``.
+Protocol: see ``scripts/_shared.py``. Post-processors are fitted on
+inner out-of-fold scores of the outer-training portion and evaluated on
+the held-out outer fold. Unmitigated, DP, Calibration and OCF share the
+same screening budget (the base rate of the fitting data); EO's budget
+is whatever its LP solution implies and is reported.
 
-ML baselines
-------------
-1. Logistic Regression
-2. Random Forest
-3. Multi-Layer Perceptron
-4. XGBoost (if installed)
-
-Fairness conditions (post-processing on each baseline's scores)
----------------------------------------------------------------
-- Unmitigated (single global threshold)
-- DP (group thresholds matching mean(y))
-- EO (HPS-LP-based, randomized; ``ocf.eo_hardt``)
-- Calibration (per-group isotonic + global threshold)
-- OCF (Algorithm 1; rho_a = c * pi_a)
+Outputs (in --out-dir)
+----------------------
+scores_<model>.parquet   long-form fitting/evaluation scores (re-used by 04-09)
+preds_<model>.parquet    pooled out-of-fold decisions per repeat
+fold_metrics.csv         one row per model x method x repeat x fold x weighting
+pooled_metrics.csv       metrics of pooled out-of-fold decisions per repeat
+summary.csv              mean and SD over folds and repeats
+headline_table.csv       key columns for the highest-burden group
+discrimination.csv       AUROC and Brier score per fold (evaluation scores)
 
 Usage
 -----
-    python 03_train_and_audit.py \\
-        --data data/brfss_2024_clean.parquet \\
-        --n-folds 5
+    python 03_train_and_audit.py --data data/brfss_2024_clean.parquet \\
+        --out-dir results --outer-folds 5 --inner-folds 5 --repeats 1
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-import warnings
+import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, brier_score_loss
-from sklearn.model_selection import StratifiedKFold
-from sklearn.neural_network import MLPClassifier
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.metrics import brier_score_loss, roc_auc_score
 
-warnings.filterwarnings("ignore", category=UserWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
-
-HERE = Path(__file__).resolve().parent
-for cand in (HERE.parent, HERE.parent.parent, Path.cwd()):
-    if (cand / "ocf" / "__init__.py").exists():
-        sys.path.insert(0, str(cand))
-        break
-
-import ocf  # noqa: E402
-
-NUMERIC_FEATURES = [
-    "male", "has_insurance", "regular_provider", "cost_barrier",
-    "binge_drink", "current_smoker", "heavy_drink", "meets_aerobic",
-    "gen_health", "diabetes", "metro",
-]
-CATEGORICAL_FEATURES = [
-    "age_group", "education", "income", "marital", "region",
-]
-TARGET = "hiv_tested_ever"
-
-
-def build_design_matrix(df: pd.DataFrame) -> tuple:
-    df = df.dropna(subset=[TARGET]).reset_index(drop=True)
-    num_used = [c for c in NUMERIC_FEATURES if c in df.columns]
-    cat_used = [c for c in CATEGORICAL_FEATURES if c in df.columns]
-    X = df[num_used + cat_used].copy()
-    y = df[TARGET].astype(int).values
-    a_dict: dict[str, np.ndarray] = {}
-    if "race_eth" in df.columns:
-        a_dict["race_eth"] = df["race_eth"].astype(str).values
-    if "msm" in df.columns:
-        a_dict["msm"] = df["msm"].values
-    return X, y, a_dict, num_used, cat_used
-
-
-def make_preprocessor(num_used, cat_used):
-    return ColumnTransformer([
-        ("num", Pipeline([
-            ("impute", SimpleImputer(strategy="median")),
-            ("scale", StandardScaler()),
-        ]), num_used),
-        ("cat", Pipeline([
-            ("impute", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-        ]), cat_used),
-    ])
-
-
-def get_classifiers(random_state: int = 42) -> dict:
-    out = {
-        "LogisticRegression": LogisticRegression(
-            max_iter=500, C=1.0, random_state=random_state, solver="lbfgs",
-        ),
-        "RandomForest": RandomForestClassifier(
-            n_estimators=200, max_depth=12, min_samples_leaf=20,
-            n_jobs=-1, random_state=random_state,
-        ),
-        "MLP": MLPClassifier(
-            hidden_layer_sizes=(64, 32), max_iter=200,
-            early_stopping=True, random_state=random_state,
-        ),
-    }
-    try:
-        from xgboost import XGBClassifier
-        out["XGBoost"] = XGBClassifier(
-            n_estimators=200, max_depth=6, learning_rate=0.1,
-            eval_metric="logloss", random_state=random_state,
-            n_jobs=-1, verbosity=0,
-        )
-    except ImportError:
-        print("  [info] xgboost not installed — skipping XGBoost.")
-    return out
-
-
-def audit_one_model(name, model, X, y, a, num_used, cat_used,
-                    n_folds: int = 5, random_state: int = 42) -> pd.DataFrame:
-    print(f"\n--- Auditing {name} ---")
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=random_state)
-    all_rows: list[dict] = []
-    for fold, (tr, te) in enumerate(skf.split(X, y)):
-        Xtr, Xte = X.iloc[tr], X.iloc[te]
-        ytr, yte = y[tr], y[te]
-        ate = a[te]
-        pre = make_preprocessor(num_used, cat_used)
-        pipe = Pipeline([("pre", pre), ("clf", model)])
-        pipe.fit(Xtr, ytr)
-        scores = pipe.predict_proba(Xte)[:, 1]
-        auroc = float(roc_auc_score(yte, scores))
-        brier = float(brier_score_loss(yte, scores))
-        result = ocf.evaluate_all(scores, yte, ate, seed=random_state + fold)
-        for row in result["rows"]:
-            row["fold"] = fold
-            row["model"] = name
-            row["auroc"] = auroc
-            row["brier"] = brier
-            all_rows.append(row)
-        print(f"  fold {fold}: AUROC={auroc:.4f}  Brier={brier:.4f}")
-    return pd.DataFrame(all_rows)
-
-
-def summarize_audit(audit_df: pd.DataFrame) -> pd.DataFrame:
-    metric_cols = [c for c in audit_df.columns
-                   if c not in ("fold", "model", "method")]
-    rows = []
-    for (model, method), grp in audit_df.groupby(["model", "method"]):
-        row: dict = {"model": model, "method": method}
-        for col in metric_cols:
-            vals = grp[col].dropna().to_numpy()
-            if len(vals):
-                try:
-                    row[col + "_mean"] = float(np.mean(vals))
-                    row[col + "_std"] = float(np.std(vals))
-                except (TypeError, ValueError):
-                    pass
-        rows.append(row)
-    return pd.DataFrame(rows)
-
-
-def make_headline_table(audit_df: pd.DataFrame, high_g: str) -> pd.DataFrame:
-    rows = []
-    for (model, method), grp in audit_df.groupby(["model", "method"]):
-        tpr_col = f"TPR_{high_g}"
-        if tpr_col not in grp.columns:
-            continue
-        rows.append({
-            "model": model,
-            "method": method,
-            "auroc_mean": grp["auroc"].mean(),
-            "accuracy_mean": grp["accuracy"].mean(),
-            "DPD_mean": grp["DPD"].mean(),
-            "EOD_mean": grp["EOD"].mean(),
-            "OCF_violation_mean": grp["OCF_violation"].mean(),
-            f"TPR_{high_g}_mean": grp[tpr_col].mean(),
-            f"rho_{high_g}_mean": grp[f"rho_{high_g}"].mean(),
-        })
-    df = pd.DataFrame(rows)
-    out_rows = []
-    for model in df["model"].unique():
-        sub = df[df["model"] == model].copy()
-        if "Unmitigated" not in sub["method"].values:
-            continue
-        baseline = float(sub.loc[sub["method"] == "Unmitigated",
-                                f"TPR_{high_g}_mean"].iloc[0])
-        sub[f"d_TPR_{high_g}_vs_unmit"] = sub[f"TPR_{high_g}_mean"] - baseline
-        out_rows.append(sub)
-    return pd.concat(out_rows, ignore_index=True)
+from _shared import (TARGET, PREDICTORS, available_models, cross_fitted_audit,
+                     iter_folds, load_analytic, nested_cross_fit_scores,
+                     pooled_metrics, summarize)
 
 
 def main() -> int:
@@ -203,91 +46,90 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="./data/brfss_2024_clean.parquet")
     ap.add_argument("--out-dir", default="./results")
-    ap.add_argument("--n-folds", type=int, default=5)
+    ap.add_argument("--models", nargs="*", default=None)
+    ap.add_argument("--outer-folds", type=int, default=5)
+    ap.add_argument("--inner-folds", type=int, default=5)
+    ap.add_argument("--repeats", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--protected", default="race_eth", choices=["race_eth", "msm"])
     ap.add_argument("--sample-frac", type=float, default=1.0)
-    ap.add_argument("--high-burden", default=None)
+    ap.add_argument("--reuse-scores", action="store_true",
+                    help="skip training when scores_<model>.parquet exists")
     args = ap.parse_args()
 
-    data_path = Path(args.data)
-    if not data_path.exists():
-        print(f"ERROR: {data_path} not found.")
-        return 1
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    df = load_analytic(args.data, args.protected, args.sample_frac, args.seed)
+    print(f"[data] {args.data}: n={len(df):,}, predictors={len(PREDICTORS)}")
+    a = df[args.protected].to_numpy()
+    y = df[TARGET].astype(int).to_numpy()
+    for g in sorted(np.unique(a)):
+        print(f"   {g:12s} n={int((a == g).sum()):8,d}  pi={y[a == g].mean():.4f}")
+    weighted_runs = [False] + ([True] if "_LLCPWT" in df.columns else [])
 
-    print(f"[load] {data_path}")
-    df = pd.read_parquet(data_path)
-    print(f"  shape: {df.shape}")
-    if args.sample_frac < 1.0:
-        n_orig = len(df)
-        df = df.sample(frac=args.sample_frac, random_state=42)
-        print(f"  subsampled: {len(df):,} from {n_orig:,}")
-    if args.protected == "msm" and "msm" not in df.columns:
-        print("ERROR: MSM column not present.")
-        return 1
-    if args.protected == "msm":
-        df = df[df["msm"].notna()].copy()
+    fold_rows, pooled_rows, disc_rows = [], [], []
+    for model in available_models(args.models):
+        t0 = time.time()
+        spath = out / f"scores_{model}.parquet"
+        if args.reuse_scores and spath.exists():
+            scores = pd.read_parquet(spath)
+            print(f"[{model}] reusing {spath}")
+        else:
+            print(f"[{model}] nested cross-fitting ...")
+            scores = nested_cross_fit_scores(
+                df, model, outer_folds=args.outer_folds, inner_folds=args.inner_folds,
+                repeats=args.repeats, base_seed=args.seed)
+            scores.to_parquet(spath, index=False)
+        for r, k, _, _, eid, es in iter_folds(scores):
+            disc_rows.append({"model": model, "repeat": r, "fold": k,
+                              "auroc": roc_auc_score(y[eid], es),
+                              "brier": brier_score_loss(y[eid], es)})
+        pred_frames = []
+        for weighted in weighted_runs:
+            rows, preds, order = cross_fitted_audit(
+                df, scores, protected=args.protected, weighted=weighted, seed=args.seed)
+            legacy, _, _ = cross_fitted_audit(
+                df, scores, protected=args.protected, weighted=weighted,
+                methods=("Calibration",), calibration_mode="fixed0.5", seed=args.seed)
+            legacy["method"] = "Calibration_t0.5"
+            rows = pd.concat([rows, legacy], ignore_index=True)
+            rows["model"] = model
+            fold_rows.append(rows)
+            pm = pooled_metrics(df, preds, order, protected=args.protected, weighted=weighted)
+            pm["model"] = model
+            pooled_rows.append(pm)
+            if not weighted:
+                for r in preds:
+                    fr = pd.DataFrame({"repeat": r, "row_id": order[r]})
+                    for m, yh in preds[r].items():
+                        fr[m] = yh.astype(np.int8)
+                    pred_frames.append(fr)
+        pd.concat(pred_frames, ignore_index=True).to_parquet(out / f"preds_{model}.parquet", index=False)
+        print(f"[{model}] done in {time.time() - t0:.0f}s")
 
-    X, y, a_dict, num_used, cat_used = build_design_matrix(df)
-    a_arr = a_dict[args.protected]
-    groups = list(np.unique(a_arr))
-    if args.high_burden is None:
-        base_rates = {g: float(np.mean(y[a_arr == g])) for g in groups}
-        high_burden = max(base_rates, key=base_rates.get)
-        print(f"  auto-detected high-burden group: '{high_burden}' "
-              f"(pi={base_rates[high_burden]:.4f})")
-    else:
-        high_burden = args.high_burden
+    folds = pd.concat(fold_rows, ignore_index=True)
+    folds.to_csv(out / "fold_metrics.csv", index=False)
+    pooled = pd.concat(pooled_rows, ignore_index=True)
+    pooled.to_csv(out / "pooled_metrics.csv", index=False)
+    summary = summarize(folds)
+    summary.to_csv(out / "summary.csv", index=False)
+    disc = pd.DataFrame(disc_rows)
+    disc.to_csv(out / "discrimination.csv", index=False)
 
-    print(f"\n[setup]  protected={args.protected}, groups={groups}")
-    for g in groups:
-        print(f"    {g:15s}: n={int((a_arr == g).sum()):7,d}  "
-              f"pi={float(np.mean(y[a_arr == g])):.4f}")
-
-    classifiers = get_classifiers()
-    audits = [
-        audit_one_model(name, model, X, y, a_arr, num_used, cat_used,
-                       n_folds=args.n_folds)
-        for name, model in classifiers.items()
-    ]
-    full = pd.concat(audits, ignore_index=True)
-    full.to_csv(out_dir / "all_metrics.csv", index=False)
-    print(f"\n  saved: {out_dir / 'all_metrics.csv'}")
-
-    summary = summarize_audit(full)
-    summary.to_csv(out_dir / "summary.csv", index=False)
-    print(f"  saved: {out_dir / 'summary.csv'}")
-
-    headline = make_headline_table(full, high_burden)
-    headline.to_csv(out_dir / "headline_table.csv", index=False)
-    print(f"  saved: {out_dir / 'headline_table.csv'}")
-
-    print("\n" + "=" * 78)
-    print(f"HEADLINE: TPR change for '{high_burden}' (highest-burden group)")
-    print("=" * 78)
-    display_cols = ["model", "method",
-                   f"TPR_{high_burden}_mean", f"d_TPR_{high_burden}_vs_unmit",
-                   "DPD_mean", "OCF_violation_mean", "accuracy_mean"]
-    available = [c for c in display_cols if c in headline.columns]
-    print(headline[available].round(4).to_string(index=False))
-
-    print("\n" + "=" * 78)
-    print("THEOREM VERIFICATION ON BRFSS 2024 (cross-validation)")
-    print("=" * 78)
-    for model in headline["model"].unique():
-        sub = headline[headline["model"] == model]
-        col = f"d_TPR_{high_burden}_vs_unmit"
-        if col not in sub.columns:
-            continue
-        dp_change = float(sub.loc[sub["method"] == "DP", col].iloc[0])
-        ocf_change = float(sub.loc[sub["method"] == "OCF", col].iloc[0])
-        thm1 = "✓" if dp_change < 0 else "✗"
-        thm4 = "✓" if ocf_change > dp_change else "✗"
-        print(f"  {model:20s}:  Thm1 DP-Harm: {thm1} "
-              f"(ΔTPR={dp_change:+.4f})    "
-              f"Thm4 OCF>DP: {thm4} "
-              f"(ΔTPR={ocf_change:+.4f} > {dp_change:+.4f})")
+    groups = sorted(np.unique(a))
+    high = max(groups, key=lambda g: y[a == g].mean())
+    cols = ["model", "method", "weighted", "accuracy_mean", "selection_rate_mean",
+            f"rho_{high}_mean", f"TPR_{high}_mean", f"NNS_{high}_mean",
+            "TPR_range_mean", "DPD_mean", "EOD_mean", "OCF_violation_mean"]
+    head = summary[[c for c in cols if c in summary.columns]]
+    head.to_csv(out / "headline_table.csv", index=False)
+    with open(out / "run_config.json", "w") as fh:
+        json.dump(vars(args) | {"high_burden_group": high,
+                                "n": int(len(df)), "groups": groups}, fh, indent=2)
+    print("\nHeadline (unweighted, mean over folds):")
+    print(head[~head["weighted"]].round(4).to_string(index=False))
+    print("\nAUROC by model:")
+    print(disc.groupby("model")["auroc"].agg(["mean", "std"]).round(4).to_string())
     return 0
 
 

@@ -359,37 +359,60 @@ def evaluate_all(
 # Bootstrap
 # =============================================================================
 
+class DesignSampler:
+    """Vectorised bootstrap resampler for a stratified cluster design.
+
+    * ``psu`` given: within every stratum draw as many PSUs as it has,
+      with replacement (Rao-Wu with m_h = n_h); a stratum with a single
+      PSU keeps it unchanged.
+    * only ``strata``: rows are resampled within strata.
+    * neither: i.i.d. row bootstrap.
+    """
+
+    def __init__(self, n: int, strata: np.ndarray | None = None,
+                 psu: np.ndarray | None = None) -> None:
+        self.n = n
+        strata = np.zeros(n, dtype=int) if strata is None else np.asarray(strata)
+        _, h = np.unique(strata, return_inverse=True)
+        if psu is None:
+            unit = np.arange(n)
+        else:
+            # PSU ids are only unique within strata in many surveys
+            _, unit = np.unique(np.stack([h, np.unique(np.asarray(psu), return_inverse=True)[1]]),
+                                axis=1, return_inverse=True)
+            unit = unit.ravel()
+        n_units = int(unit.max()) + 1
+        unit_stratum = np.empty(n_units, dtype=np.int64)
+        unit_stratum[unit] = h
+        order = np.argsort(unit_stratum, kind="mergesort")  # units grouped by stratum
+        counts = np.bincount(unit_stratum, minlength=int(h.max()) + 1)
+        self._unit = unit
+        self._units_sorted = order
+        self._offsets = np.concatenate([[0], np.cumsum(counts)[:-1]])
+        self._counts = counts
+        self._n_units = n_units
+        self._single = counts == 1
+
+    def sample(self, rng: np.random.Generator) -> np.ndarray:
+        counts = self._counts
+        strata_rep = np.repeat(np.arange(len(counts)), counts)
+        u = rng.random(len(strata_rep))
+        pos = self._offsets[strata_rep] + np.floor(u * counts[strata_rep]).astype(np.int64)
+        # strata with a single unit: keep it (no between-unit variance)
+        pos = np.where(self._single[strata_rep], self._offsets[strata_rep], pos)
+        drawn = self._units_sorted[pos]
+        mult = np.bincount(drawn, minlength=self._n_units)
+        return np.repeat(np.arange(self.n), mult[self._unit])
+
+
 def design_bootstrap_indices(
     n: int,
     rng: np.random.Generator,
     strata: np.ndarray | None = None,
     psu: np.ndarray | None = None,
 ) -> np.ndarray:
-    """One bootstrap resample of row indices.
-
-    * ``psu`` given: resample PSUs with replacement within each stratum
-      (Rao-Wu style with m_h = n_h; strata with one PSU keep it).
-    * only ``strata``: resample rows within strata.
-    * neither: i.i.d. row bootstrap.
-    """
-    if strata is None:
-        strata = np.zeros(n, dtype=int)
-    strata = np.asarray(strata)
-    parts: list[np.ndarray] = []
-    for h in np.unique(strata):
-        idx_h = np.flatnonzero(strata == h)
-        if psu is None:
-            parts.append(rng.choice(idx_h, size=len(idx_h), replace=True))
-            continue
-        p_h = np.asarray(psu)[idx_h]
-        units, inv = np.unique(p_h, return_inverse=True)
-        if len(units) == 1:
-            parts.append(idx_h)
-            continue
-        members = [idx_h[inv == k] for k in range(len(units))]
-        draw = rng.integers(0, len(units), size=len(units))
-        parts.extend(members[k] for k in draw)
-    return np.concatenate(parts)
+    """One bootstrap resample of row indices (see :class:`DesignSampler`)."""
+    return DesignSampler(n, strata, psu).sample(rng)
 
 
 def bootstrap_fixed_predictions(
@@ -418,9 +441,10 @@ def bootstrap_fixed_predictions(
         r = metrics_row(m, yh, y, a, groups, w)
         r["bootstrap_id"] = -1
         rows.append(r)
+    sampler = DesignSampler(len(y), strata, psu)
     for b in range(n_bootstrap):
         rng = np.random.default_rng(seed + b)
-        idx = design_bootstrap_indices(len(y), rng, strata, psu)
+        idx = sampler.sample(rng)
         wb = None if w is None else w[idx]
         for m, yh in preds.items():
             r = metrics_row(m, np.asarray(yh)[idx], y[idx], a[idx], groups, wb)
@@ -456,9 +480,10 @@ def stratified_bootstrap_audit(
         r["bootstrap_id"] = -1
         rows.append(r)
     scores = np.asarray(scores, dtype=float)
+    sampler = DesignSampler(n, strata)
     for b in range(n_bootstrap):
         rng = np.random.default_rng(seed + b)
-        idx = design_bootstrap_indices(n, rng, strata)
+        idx = sampler.sample(rng)
         res_b = evaluate_all(scores[idx], y[idx], a[idx], protected_groups,
                              seed=seed + b, methods=methods, ocf_c=ocf_c,
                              ocf_target_aggregate_rate=ocf_target_aggregate_rate)

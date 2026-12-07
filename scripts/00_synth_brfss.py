@@ -131,12 +131,19 @@ def generate_synthetic_brfss(n: int = 400_000, seed: int = 20260523) -> pd.DataF
         "meets_aerobic": meets_aerobic, "gen_health": gen_health,
         "diabetes": diabetes,
     })
+    # Synthetic survey design: 50 strata x 4 PSUs, lognormal weights.
+    df["_STSTR"] = rng.integers(0, 50, size=n).astype(float)
+    df["_PSU"] = df["_STSTR"] * 10 + rng.integers(0, 4, size=n)
+    df["_LLCPWT"] = np.exp(rng.normal(5.5, 0.8, size=n))
+    df["state_fips"] = rng.integers(1, 57, size=n).astype(float)
+    df["survey_year"] = 0  # synthetic
+    df = df.drop(columns=["meets_aerobic"])
     df["race_eth"] = pd.Categorical(df["race_eth"], categories=races)
     df["age_group"] = pd.Categorical(
         df["age_group"], categories=["18-24", "25-34", "35-49", "50+"], ordered=True
     )
     df["region"] = pd.Categorical(
-        df["region"], categories=["South", "Northeast", "Midwest", "West"]
+        df["region"], categories=["South", "Northeast", "Midwest", "West", "Territory"]
     )
     return df
 
