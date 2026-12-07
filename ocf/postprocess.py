@@ -45,6 +45,34 @@ def _quantile_threshold(scores: np.ndarray, target_rate: float) -> float:
     return float(np.quantile(scores, 1.0 - target_rate))
 
 
+def _weighted_quantile_threshold(
+    scores: np.ndarray, target_rate: float, sample_weight: np.ndarray | None
+) -> float:
+    r"""Weighted analogue of :func:`_quantile_threshold`.
+
+    Returns the threshold ``t`` such that the *weighted* share of
+    observations with ``scores >= t`` is the smallest value that is at
+    least ``target_rate``. With ``sample_weight=None`` this falls back to
+    :func:`_quantile_threshold` so unweighted results are unchanged.
+    """
+    if sample_weight is None:
+        return _quantile_threshold(scores, target_rate)
+    if target_rate <= 0:
+        return float("inf")
+    if target_rate >= 1:
+        return float("-inf")
+    scores = np.asarray(scores, dtype=float)
+    w = np.asarray(sample_weight, dtype=float)
+    if len(scores) == 0 or not np.isfinite(w).all() or w.sum() <= 0:
+        return _quantile_threshold(scores, target_rate)
+    order = np.argsort(-scores, kind="mergesort")
+    s_sorted = scores[order]
+    cum = np.cumsum(w[order]) / w.sum()
+    k = int(np.searchsorted(cum, target_rate, side="left"))
+    k = min(k, len(s_sorted) - 1)
+    return float(s_sorted[k])
+
+
 def _safe_clip(rate: float, lo: float = 1e-4, hi: float = 1 - 1e-4) -> float:
     """Clip a probability to numerically safe range."""
     return float(min(max(rate, lo), hi))
@@ -228,11 +256,16 @@ def fit_ocf(
     # Step 4: solve threshold per group
     thresholds: dict[Any, float] = {}
     for g in groups:
-        scores_g = scores[a == g]
+        mask = a == g
+        scores_g = scores[mask]
         if len(scores_g) == 0:
             thresholds[g] = float("inf")
         else:
-            thresholds[g] = _quantile_threshold(scores_g, target_rho[g])
+            thresholds[g] = _weighted_quantile_threshold(
+                scores_g,
+                target_rho[g],
+                None if sample_weight is None else sample_weight[mask],
+            )
 
     return OCFResult(
         thresholds=thresholds,
@@ -301,8 +334,13 @@ def fit_dp(
             target_rate = float(np.sum(sw * y) / np.sum(sw))
 
     groups = list(np.unique(a))
+    sw_all = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
     thresholds = {
-        g: _quantile_threshold(scores[a == g], float(target_rate))
+        g: _weighted_quantile_threshold(
+            scores[a == g],
+            float(target_rate),
+            None if sw_all is None else sw_all[a == g],
+        )
         for g in groups
     }
     return DPResult(thresholds=thresholds, target_rate=float(target_rate))
@@ -323,6 +361,28 @@ def predict_dp(
 class CalibrationResult:
     calibrators: dict[Any, Any]  # IsotonicRegression or None
     threshold: float
+    target_rate: float = float("nan")
+    # Secondary threshold on the raw score, used only to break ties at
+    # ``threshold`` (isotonic output is a step function, so many units
+    # share the same calibrated value). ``-inf`` means "no tie-breaking".
+    tie_threshold: float = float("-inf")
+
+
+def _apply_calibrators(
+    scores: np.ndarray, a: np.ndarray, calibrators: Mapping[Any, Any]
+) -> np.ndarray:
+    """Map raw scores to per-group calibrated probabilities.
+
+    Groups without a fitted calibrator (too small) keep their raw score.
+    Groups never seen at fit time also keep their raw score.
+    """
+    cal = np.asarray(scores, dtype=float).copy()
+    for g, ir in calibrators.items():
+        mask = a == g
+        if ir is None or not mask.any():
+            continue
+        cal[mask] = ir.predict(cal[mask])
+    return cal
 
 
 def fit_calibration(
@@ -331,17 +391,31 @@ def fit_calibration(
     y: np.ndarray,
     threshold: float = 0.5,
     min_group_size: int = 50,
+    target_rate: float | None = None,
+    sample_weight: np.ndarray | None = None,
 ) -> CalibrationResult:
-    """Algorithm 4: group-wise isotonic calibration, then global threshold.
+    """Algorithm 4: group-wise isotonic calibration, then one global threshold.
 
-    Recalibrates scores within each group via isotonic regression so
-    that within-group reliability curves are aligned, then applies a
-    single global threshold (default 0.5). Provided as a baseline; not
-    the paper's recommended method.
+    Recalibrates scores within each group via isotonic regression, then
+    applies a single threshold on the calibrated scale.
+
+    Two modes:
+
+    * ``target_rate=None`` (legacy): fixed threshold ``threshold``
+      (default 0.5). The resulting aggregate selection rate is whatever
+      the 0.5 cut-off implies, so it is generally NOT comparable with the
+      other post-processors.
+    * ``target_rate`` given: the global threshold on the calibrated
+      scale is chosen so the (weighted) aggregate selection rate on the
+      fitting data equals ``target_rate``. Use this for comparisons at a
+      matched screening budget; with ``target_rate=mean(y)`` it is the
+      accuracy-optimal group-aware rule at that budget when scores are
+      calibrated within groups.
     """
     scores = np.asarray(scores, dtype=float)
     a = np.asarray(a)
     y = np.asarray(y).astype(int)
+    sw = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
     calibrators: dict[Any, Any] = {}
     for g in np.unique(a):
         mask = a == g
@@ -349,28 +423,42 @@ def fit_calibration(
             calibrators[g] = None
             continue
         ir = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-        ir.fit(scores[mask], y[mask])
+        ir.fit(scores[mask], y[mask], sample_weight=None if sw is None else sw[mask])
         calibrators[g] = ir
-    return CalibrationResult(calibrators=calibrators, threshold=float(threshold))
+    if target_rate is None:
+        return CalibrationResult(calibrators=calibrators, threshold=float(threshold))
+    cal = _apply_calibrators(scores, a, calibrators)
+    rate = float(target_rate)
+    if rate <= 0:
+        return CalibrationResult(calibrators, float("inf"), rate, float("inf"))
+    if rate >= 1:
+        return CalibrationResult(calibrators, float("-inf"), rate, float("-inf"))
+    # Rank by calibrated score, breaking ties by the raw score, so the
+    # fitted budget is met as closely as the data allow.
+    order = np.lexsort((-scores, -cal))
+    w = np.ones_like(cal) if sw is None else sw
+    cum = np.cumsum(w[order]) / w.sum()
+    k = min(int(np.searchsorted(cum, rate, side="left")), len(order) - 1)
+    return CalibrationResult(
+        calibrators=calibrators,
+        threshold=float(cal[order[k]]),
+        target_rate=rate,
+        tie_threshold=float(scores[order[k]]),
+    )
 
 
 def predict_calibration(
     scores: np.ndarray, a: np.ndarray, result: CalibrationResult
 ) -> np.ndarray:
-    """Apply fitted per-group calibrators, then threshold."""
+    """Apply fitted per-group calibrators, then the global threshold."""
     scores = np.asarray(scores, dtype=float)
     a = np.asarray(a)
-    y_hat = np.zeros_like(scores, dtype=int)
-    for g, ir in result.calibrators.items():
-        mask = a == g
-        if not mask.any():
-            continue
-        if ir is None:
-            y_hat[mask] = (scores[mask] >= result.threshold).astype(int)
-        else:
-            cal = ir.predict(scores[mask])
-            y_hat[mask] = (cal >= result.threshold).astype(int)
-    return y_hat
+    cal = _apply_calibrators(scores, a, result.calibrators)
+    if result.tie_threshold == float("-inf"):
+        return (cal >= result.threshold).astype(int)
+    above = cal > result.threshold
+    tied = (cal == result.threshold) & (scores >= result.tie_threshold)
+    return (above | tied).astype(int)
 
 
 # =============================================================================
@@ -403,7 +491,11 @@ def fit_unmitigated(
         else:
             sw = np.asarray(sample_weight, dtype=float)
             target_rate = float(np.sum(sw * y) / np.sum(sw))
-    t = _quantile_threshold(scores, float(target_rate))
+    t = _weighted_quantile_threshold(
+        scores,
+        float(target_rate),
+        None if sample_weight is None else np.asarray(sample_weight, dtype=float),
+    )
     return UnmitResult(threshold=t, target_rate=float(target_rate))
 
 

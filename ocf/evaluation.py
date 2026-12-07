@@ -1,33 +1,37 @@
 """
 ocf.evaluation — multi-method comparison harness.
 
-Provides :func:`evaluate_all` which fits every available post-processing
-method on a (scores, a, y) triple and returns per-group metrics in a
-long-form ``list[dict]``. Used in the pipeline scripts to produce the
-``all_metrics.csv``, ``headline_table.csv``, and bootstrap summary
-files reported in the paper.
+Two ways to evaluate post-processors:
 
-Also provides :func:`stratified_bootstrap_audit` which wraps
-``evaluate_all`` with a stratified bootstrap to compute confidence
-intervals.
+* :func:`evaluate_cross_fitted` (use this for reported results). The
+  post-processors (thresholds, base rates, calibrators, EO mixing
+  rates) are fitted on one set of scores — out-of-fold scores of the
+  *training* portion — and evaluated on a disjoint evaluation set.
+  Nothing estimated from the evaluation labels enters the decision
+  rule.
+* :func:`evaluate_all` (in-sample diagnostic). Fits and evaluates on the
+  same data. Kept for backward compatibility and for unit tests that
+  check the algebra of each post-processor; its metrics are optimistic
+  (OCF violation is ~0 by construction) and must not be reported as
+  out-of-sample performance.
+
+Metrics can be survey-weighted (``sample_weight``). Group-level metrics
+include selection rate, TPR, FPR, PPV, base rate and the number needed
+to screen (NNS = 1 / PPV).
+
+:func:`bootstrap_fixed_predictions` gives design-based bootstrap CIs for
+metrics of *fixed* decisions (e.g., the pooled out-of-fold decisions of a
+cross-fitted run), resampling PSUs within strata when design variables
+are supplied. :func:`stratified_bootstrap_audit` (refit thresholds in
+every replicate, in-sample) is kept for backward compatibility.
 """
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ocf.metrics import (
-    base_rate,
-    selection_rate,
-    true_positive_rate,
-    false_positive_rate,
-    positive_predictive_value,
-    demographic_parity_difference,
-    equalized_odds_difference,
-    ocf_violation,
-    ocf_violation_ratio_spread,
-)
+from ocf.metrics import _optimal_c
 from ocf.postprocess import (
     fit_ocf,
     predict_ocf,
@@ -40,30 +44,285 @@ from ocf.postprocess import (
 )
 from ocf.eo_hardt import fit_eo_hardt, predict_eo_hardt
 
+ALL_METHODS: tuple[str, ...] = ("Unmitigated", "DP", "EO", "Calibration", "OCF")
 
-def _row_for_method(
+
+# =============================================================================
+# Metrics (optionally weighted)
+# =============================================================================
+
+def _wmean(x: np.ndarray, w: np.ndarray) -> float:
+    s = float(np.sum(w))
+    if s <= 0 or len(x) == 0:
+        return float("nan")
+    return float(np.sum(w * x) / s)
+
+
+def _spread(vals: Sequence[float]) -> float:
+    f = [v for v in vals if np.isfinite(v)]
+    if not f:
+        return float("nan")
+    return float(max(f) - min(f))
+
+
+def group_metrics(
+    y_hat: np.ndarray,
+    y: np.ndarray,
+    a: np.ndarray,
+    groups: Sequence[Any],
+    sample_weight: np.ndarray | None = None,
+) -> dict[Any, dict[str, float]]:
+    """Per-group rho, TPR, FPR, PPV, NNS, pi and (weighted) n."""
+    y_hat = np.asarray(y_hat).astype(int)
+    y = np.asarray(y).astype(int)
+    a = np.asarray(a)
+    w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
+    out: dict[Any, dict[str, float]] = {}
+    for g in groups:
+        m = a == g
+        yh, yy, ww = y_hat[m], y[m], w[m]
+        pos, neg, sel = yy == 1, yy == 0, yh == 1
+        ppv = _wmean(yy[sel], ww[sel]) if sel.any() else float("nan")
+        out[g] = {
+            "n": float(m.sum()),
+            "rho": _wmean(yh, ww) if m.any() else float("nan"),
+            "TPR": _wmean(yh[pos], ww[pos]) if pos.any() else float("nan"),
+            "FPR": _wmean(yh[neg], ww[neg]) if neg.any() else float("nan"),
+            "PPV": ppv,
+            "NNS": (1.0 / ppv) if np.isfinite(ppv) and ppv > 0 else float("nan"),
+            "pi": _wmean(yy, ww) if m.any() else float("nan"),
+        }
+    return out
+
+
+def metrics_row(
     method: str,
     y_hat: np.ndarray,
     y: np.ndarray,
     a: np.ndarray,
     groups: Sequence[Any],
+    sample_weight: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Compute all standard metrics for one (method, y_hat) pair."""
+    """All metrics for one decision vector.
+
+    Unweighted values coincide with :mod:`ocf.metrics` (DPD, EOD,
+    OCF violation in its normalised L-infinity form).
+    """
+    y_hat = np.asarray(y_hat).astype(int)
+    y = np.asarray(y).astype(int)
+    w = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, float)
+    gm = group_metrics(y_hat, y, a, groups, sample_weight)
+    rho = np.array([gm[g]["rho"] for g in groups])
+    pi = np.array([gm[g]["pi"] for g in groups])
+    tpr = [gm[g]["TPR"] for g in groups]
+    fpr = [gm[g]["FPR"] for g in groups]
+
     row: dict[str, Any] = {"method": method}
-    row["accuracy"] = float(np.mean(y_hat == y))
-    row["DPD"] = demographic_parity_difference(y_hat, a, groups=groups)
-    row["EOD"] = equalized_odds_difference(y_hat, y, a, groups=groups)
-    row["OCF_violation"] = ocf_violation(y_hat, y, a, groups=groups)
-    row["OCF_violation_ratio_spread"] = ocf_violation_ratio_spread(
-        y_hat, y, a, groups=groups
+    row["accuracy"] = _wmean((y_hat == y).astype(float), w)
+    row["selection_rate"] = _wmean(y_hat.astype(float), w)
+    row["base_rate"] = _wmean(y.astype(float), w)
+    pos = y == 1
+    row["TPR_overall"] = _wmean(y_hat[pos], w[pos]) if pos.any() else float("nan")
+    row["DPD"] = _spread(list(rho))
+    row["TPR_range"] = _spread(tpr)
+    row["FPR_range"] = _spread(fpr)
+    row["EOD"] = (
+        float(max(row["TPR_range"], row["FPR_range"]))
+        if np.isfinite(row["TPR_range"]) and np.isfinite(row["FPR_range"])
+        else float("nan")
     )
+    c_star = _optimal_c(rho, pi)
+    max_pi = float(np.nanmax(pi)) if np.isfinite(pi).any() else float("nan")
+    if np.isfinite(c_star) and max_pi > 0:
+        row["OCF_violation"] = float(np.nanmax(np.abs(rho - c_star * pi))) / max_pi
+    else:
+        row["OCF_violation"] = float("nan")
+    ratios = [r / p for r, p in zip(rho, pi) if np.isfinite(r) and p > 0]
+    row["OCF_violation_ratio_spread"] = _spread(ratios)
     for g in groups:
-        row[f"rho_{g}"] = selection_rate(y_hat, a, g)
-        row[f"TPR_{g}"] = true_positive_rate(y_hat, y, a, g)
-        row[f"FPR_{g}"] = false_positive_rate(y_hat, y, a, g)
-        row[f"PPV_{g}"] = positive_predictive_value(y_hat, y, a, g)
-        row[f"pi_{g}"] = base_rate(y, a, g)
+        for k, v in gm[g].items():
+            row[f"{k}_{g}"] = v
     return row
+
+
+# Backward-compatible private name used by older scripts
+def _row_for_method(method, y_hat, y, a, groups):  # pragma: no cover - shim
+    return metrics_row(method, y_hat, y, a, groups)
+
+
+# =============================================================================
+# Fit / predict
+# =============================================================================
+
+def fit_methods(
+    scores: np.ndarray,
+    y: np.ndarray,
+    a: np.ndarray,
+    *,
+    methods: Sequence[str] | None = None,
+    sample_weight: np.ndarray | None = None,
+    budget: float | None = None,
+    ocf_c: float | None = None,
+    ocf_pi: Mapping[Any, float] | None = None,
+    calibration_mode: str = "matched",
+) -> dict[str, Any]:
+    """Fit every requested post-processor on (scores, y, a).
+
+    Parameters
+    ----------
+    budget : float, optional
+        Aggregate screening budget (selection rate) shared by
+        Unmitigated, DP, Calibration and (when ``ocf_c`` is None) OCF.
+        Default: the (weighted) base rate of ``y``.
+    ocf_c : float, optional
+        Fixed OCF multiplier (sensitivity analysis). When given, OCF's
+        aggregate selection rate is ``c * sum_a w_a pi_a``.
+    ocf_pi : mapping, optional
+        External base rates per group (e.g., surveillance data). When
+        given, OCF targets ``rho_a = c * ocf_pi[a]`` with ``c`` chosen
+        to meet ``budget`` (or the given ``ocf_c``).
+    calibration_mode : {"matched", "fixed0.5"}
+        ``matched`` (default) sets the calibrated-score threshold so
+        the aggregate selection rate equals ``budget``; ``fixed0.5`` is
+        the legacy 0.5 cut-off.
+    """
+    scores = np.asarray(scores, dtype=float)
+    y = np.asarray(y).astype(int)
+    a = np.asarray(a)
+    methods = ALL_METHODS if methods is None else tuple(methods)
+    sw = None if sample_weight is None else np.asarray(sample_weight, float)
+    if budget is None:
+        budget = float(np.mean(y)) if sw is None else float(np.sum(sw * y) / np.sum(sw))
+
+    fits: dict[str, Any] = {}
+    if "Unmitigated" in methods:
+        fits["Unmitigated"] = fit_unmitigated(scores, y, target_rate=budget, sample_weight=sw)
+    if "DP" in methods:
+        fits["DP"] = fit_dp(scores, a, target_rate=budget, sample_weight=sw)
+    if "EO" in methods:
+        fits["EO"] = fit_eo_hardt(scores, a, y)
+    if "Calibration" in methods:
+        if calibration_mode == "matched":
+            fits["Calibration"] = fit_calibration(scores, a, y, target_rate=budget, sample_weight=sw)
+        elif calibration_mode == "fixed0.5":
+            fits["Calibration"] = fit_calibration(scores, a, y, threshold=0.5, sample_weight=sw)
+        else:
+            raise ValueError(f"unknown calibration_mode {calibration_mode!r}")
+    if "OCF" in methods:
+        if ocf_pi is None:
+            fits["OCF"] = fit_ocf(
+                scores, a, y, c=ocf_c,
+                target_aggregate_rate=None if ocf_c is not None else budget,
+                sample_weight=sw,
+            )
+        else:
+            fits["OCF"] = fit_ocf_external(
+                scores, a, ocf_pi, c=ocf_c, budget=budget, sample_weight=sw
+            )
+    return fits
+
+
+def fit_ocf_external(
+    scores: np.ndarray,
+    a: np.ndarray,
+    pi_external: Mapping[Any, float],
+    *,
+    c: float | None = None,
+    budget: float | None = None,
+    sample_weight: np.ndarray | None = None,
+):
+    """OCF with externally supplied base rates (e.g., CDC surveillance).
+
+    Targets ``rho_a = c * pi_external[a]``. If ``c`` is None it is chosen
+    so that ``sum_a w_a rho_a = budget`` where ``w_a`` is the (weighted)
+    share of group ``a`` in the fitting data. Labels are not used, so
+    the rule is unaffected by group-dependent under-ascertainment of the
+    training outcome.
+    """
+    from ocf.postprocess import OCFResult, _safe_clip, _weighted_quantile_threshold
+
+    scores = np.asarray(scores, dtype=float)
+    a = np.asarray(a)
+    sw = np.ones(len(a)) if sample_weight is None else np.asarray(sample_weight, float)
+    groups = list(np.unique(a))
+    missing = [g for g in groups if g not in pi_external]
+    if missing:
+        raise KeyError(f"external base rate missing for groups {missing}")
+    share = {g: float(sw[a == g].sum() / sw.sum()) for g in groups}
+    pi = {g: float(pi_external[g]) for g in groups}
+    exp_pi = sum(share[g] * pi[g] for g in groups)
+    if c is None:
+        if budget is None:
+            raise ValueError("give c or budget")
+        c = float(budget) / exp_pi
+    target = {g: _safe_clip(c * pi[g]) for g in groups}
+    thresholds = {
+        g: _weighted_quantile_threshold(
+            scores[a == g], target[g], None if sample_weight is None else sw[a == g]
+        )
+        for g in groups
+    }
+    return OCFResult(
+        thresholds=thresholds, c=float(c), pi_hat=pi, target_rho=target,
+        target_aggregate_rate=float(c * exp_pi),
+    )
+
+
+def predict_methods(
+    fits: Mapping[str, Any], scores: np.ndarray, a: np.ndarray, *, seed: int = 0
+) -> dict[str, np.ndarray]:
+    """Apply fitted post-processors to new scores."""
+    scores = np.asarray(scores, dtype=float)
+    a = np.asarray(a)
+    preds: dict[str, np.ndarray] = {}
+    for m, f in fits.items():
+        if m == "Unmitigated":
+            preds[m] = predict_unmitigated(scores, f)
+        elif m == "DP":
+            preds[m] = predict_dp(scores, a, f)
+        elif m == "EO":
+            preds[m] = predict_eo_hardt(scores, a, f, seed=seed)
+        elif m == "Calibration":
+            preds[m] = predict_calibration(scores, a, f)
+        else:  # OCF and OCF variants
+            preds[m] = predict_ocf(scores, a, f)
+    return preds
+
+
+def evaluate_cross_fitted(
+    scores_fit: np.ndarray,
+    y_fit: np.ndarray,
+    a_fit: np.ndarray,
+    scores_eval: np.ndarray,
+    y_eval: np.ndarray,
+    a_eval: np.ndarray,
+    protected_groups: Sequence[Any] | None = None,
+    *,
+    w_fit: np.ndarray | None = None,
+    w_eval: np.ndarray | None = None,
+    seed: int = 0,
+    methods: Sequence[str] | None = None,
+    **fit_kwargs: Any,
+) -> dict[str, Any]:
+    """Fit post-processors on (scores_fit, y_fit, a_fit), evaluate on eval.
+
+    ``scores_fit`` must be out-of-sample scores for the fitting units
+    (e.g., inner cross-validation scores on the training portion of an
+    outer fold); ``scores_eval`` come from a model that never saw the
+    evaluation units. No quantity estimated from ``y_eval`` enters the
+    decision rule.
+    """
+    a_eval = np.asarray(a_eval)
+    groups = (
+        list(protected_groups)
+        if protected_groups is not None
+        else sorted(set(np.unique(a_fit)) | set(np.unique(a_eval)), key=str)
+    )
+    fits = fit_methods(scores_fit, y_fit, a_fit, methods=methods,
+                       sample_weight=w_fit, **fit_kwargs)
+    preds = predict_methods(fits, scores_eval, a_eval, seed=seed)
+    rows = [metrics_row(m, preds[m], y_eval, a_eval, groups, w_eval) for m in preds]
+    return {"rows": rows, "preds": preds, "fits": fits}
 
 
 def evaluate_all(
@@ -76,71 +335,98 @@ def evaluate_all(
     methods: Sequence[str] | None = None,
     ocf_c: float | None = None,
     ocf_target_aggregate_rate: float | None = None,
+    calibration_mode: str = "matched",
 ) -> dict[str, Any]:
-    """Fit every post-processor and return per-method metrics.
+    """IN-SAMPLE diagnostic: fit and evaluate on the same data.
 
-    Parameters
-    ----------
-    scores, y, a : arrays
-        Validation-set scores, labels, and protected attribute.
-    protected_groups : sequence, optional
-        Ordered list of group labels (default: ``np.unique(a)``).
-    seed : int
-        Random seed for EO randomization.
-    methods : sequence of str, optional
-        Subset of ``{'Unmitigated', 'DP', 'EO', 'Calibration', 'OCF'}``
-        to evaluate. Default is all five.
-    ocf_c, ocf_target_aggregate_rate : optional
-        Passed through to :func:`ocf.postprocess.fit_ocf`. Useful for
-        sensitivity analysis over c.
-
-    Returns
-    -------
-    dict with keys
-        - ``rows``: list of per-method metric dicts
-        - ``preds``: dict ``method -> y_hat array``
-        - ``fits``: dict ``method -> fitted result dataclass``
+    Do not report these numbers as out-of-sample performance; use
+    :func:`evaluate_cross_fitted`. Kept for unit tests and for checking
+    the algebra of each post-processor.
     """
-    scores = np.asarray(scores, dtype=float)
+    a = np.asarray(a)
+    groups = list(np.unique(a)) if protected_groups is None else list(protected_groups)
+    fits = fit_methods(
+        scores, y, a, methods=methods, ocf_c=ocf_c,
+        budget=ocf_target_aggregate_rate, calibration_mode=calibration_mode,
+    )
+    preds = predict_methods(fits, scores, a, seed=seed)
+    order = [m for m in (methods or ALL_METHODS) if m in preds]
+    rows = [metrics_row(m, preds[m], y, a, groups) for m in order]
+    return {"rows": rows, "preds": preds, "fits": fits}
+
+
+# =============================================================================
+# Bootstrap
+# =============================================================================
+
+def design_bootstrap_indices(
+    n: int,
+    rng: np.random.Generator,
+    strata: np.ndarray | None = None,
+    psu: np.ndarray | None = None,
+) -> np.ndarray:
+    """One bootstrap resample of row indices.
+
+    * ``psu`` given: resample PSUs with replacement within each stratum
+      (Rao-Wu style with m_h = n_h; strata with one PSU keep it).
+    * only ``strata``: resample rows within strata.
+    * neither: i.i.d. row bootstrap.
+    """
+    if strata is None:
+        strata = np.zeros(n, dtype=int)
+    strata = np.asarray(strata)
+    parts: list[np.ndarray] = []
+    for h in np.unique(strata):
+        idx_h = np.flatnonzero(strata == h)
+        if psu is None:
+            parts.append(rng.choice(idx_h, size=len(idx_h), replace=True))
+            continue
+        p_h = np.asarray(psu)[idx_h]
+        units, inv = np.unique(p_h, return_inverse=True)
+        if len(units) == 1:
+            parts.append(idx_h)
+            continue
+        members = [idx_h[inv == k] for k in range(len(units))]
+        draw = rng.integers(0, len(units), size=len(units))
+        parts.extend(members[k] for k in draw)
+    return np.concatenate(parts)
+
+
+def bootstrap_fixed_predictions(
+    preds: Mapping[str, np.ndarray],
+    y: np.ndarray,
+    a: np.ndarray,
+    groups: Sequence[Any],
+    *,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+    sample_weight: np.ndarray | None = None,
+    strata: np.ndarray | None = None,
+    psu: np.ndarray | None = None,
+) -> list[dict[str, Any]]:
+    """Bootstrap metrics of fixed decisions (no refitting).
+
+    Replicate ``b`` uses ``np.random.default_rng(seed + b)`` so any
+    replicate can be reproduced on its own. Returns long-form rows with
+    ``bootstrap_id`` (-1 = full-sample point estimate).
+    """
     y = np.asarray(y).astype(int)
     a = np.asarray(a)
-
-    if methods is None:
-        methods = ("Unmitigated", "DP", "EO", "Calibration", "OCF")
-
-    if protected_groups is None:
-        groups = list(np.unique(a))
-    else:
-        groups = list(protected_groups)
-
-    fits: dict[str, Any] = {}
-    preds: dict[str, np.ndarray] = {}
-
-    if "Unmitigated" in methods:
-        fits["Unmitigated"] = fit_unmitigated(scores, y)
-        preds["Unmitigated"] = predict_unmitigated(scores, fits["Unmitigated"])
-    if "DP" in methods:
-        fits["DP"] = fit_dp(scores, a, y=y)
-        preds["DP"] = predict_dp(scores, a, fits["DP"])
-    if "EO" in methods:
-        fits["EO"] = fit_eo_hardt(scores, a, y)
-        preds["EO"] = predict_eo_hardt(scores, a, fits["EO"], seed=seed)
-    if "Calibration" in methods:
-        fits["Calibration"] = fit_calibration(scores, a, y, threshold=0.5)
-        preds["Calibration"] = predict_calibration(scores, a, fits["Calibration"])
-    if "OCF" in methods:
-        fits["OCF"] = fit_ocf(
-            scores,
-            a,
-            y,
-            c=ocf_c,
-            target_aggregate_rate=ocf_target_aggregate_rate,
-        )
-        preds["OCF"] = predict_ocf(scores, a, fits["OCF"])
-
-    rows = [_row_for_method(m, preds[m], y, a, groups) for m in methods if m in preds]
-
-    return {"rows": rows, "preds": preds, "fits": fits}
+    w = None if sample_weight is None else np.asarray(sample_weight, float)
+    rows: list[dict[str, Any]] = []
+    for m, yh in preds.items():
+        r = metrics_row(m, yh, y, a, groups, w)
+        r["bootstrap_id"] = -1
+        rows.append(r)
+    for b in range(n_bootstrap):
+        rng = np.random.default_rng(seed + b)
+        idx = design_bootstrap_indices(len(y), rng, strata, psu)
+        wb = None if w is None else w[idx]
+        for m, yh in preds.items():
+            r = metrics_row(m, np.asarray(yh)[idx], y[idx], a[idx], groups, wb)
+            r["bootstrap_id"] = b
+            rows.append(r)
+    return rows
 
 
 def stratified_bootstrap_audit(
@@ -155,83 +441,53 @@ def stratified_bootstrap_audit(
     ocf_c: float | None = None,
     ocf_target_aggregate_rate: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Stratified bootstrap audit with replacement.
+    """Legacy IN-SAMPLE bootstrap: refits thresholds in every replicate.
 
-    For each replicate ``b = 0, ..., n_bootstrap - 1``, resample with
-    replacement within ``strata``, then call :func:`evaluate_all` and
-    record per-method metrics. The original (point) estimate uses the
-    full data, returned as the row ``bootstrap_id = -1``.
-
-    Parameters
-    ----------
-    strata : array, optional
-        Stratification variable (e.g., census region). If ``None``, use
-        a single stratum (i.i.d. bootstrap).
-    n_bootstrap : int
-        Number of bootstrap replicates.
-    methods : sequence of str, optional
-        See :func:`evaluate_all`.
-    seed : int
-        Base random seed; replicate ``b`` uses ``seed + b``.
-
-    Returns
-    -------
-    list of dicts
-        Each dict contains: ``bootstrap_id`` (-1 for point estimate),
-        ``method``, and all metric columns.
+    Superseded by :func:`bootstrap_fixed_predictions` applied to
+    cross-fitted decisions. Replicate ``b`` uses ``default_rng(seed+b)``.
     """
-    scores = np.asarray(scores, dtype=float)
     y = np.asarray(y).astype(int)
     a = np.asarray(a)
     n = len(y)
-    if strata is None:
-        strata = np.zeros(n, dtype=int)
-    else:
-        strata = np.asarray(strata)
-
-    rng = np.random.default_rng(seed)
-    out_rows: list[dict[str, Any]] = []
-
-    # Point estimate
-    res = evaluate_all(
-        scores,
-        y,
-        a,
-        protected_groups=protected_groups,
-        seed=int(rng.integers(2**31)),
-        methods=methods,
-        ocf_c=ocf_c,
-        ocf_target_aggregate_rate=ocf_target_aggregate_rate,
-    )
-    for row in res["rows"]:
-        row["bootstrap_id"] = -1
-        out_rows.append(row)
-
-    # Stratified bootstrap by region
-    unique_strata, stratum_idx = np.unique(strata, return_inverse=True)
-    strata_indices = [np.where(stratum_idx == k)[0] for k in range(len(unique_strata))]
-
+    rows: list[dict[str, Any]] = []
+    res = evaluate_all(scores, y, a, protected_groups, seed=seed, methods=methods,
+                       ocf_c=ocf_c, ocf_target_aggregate_rate=ocf_target_aggregate_rate)
+    for r in res["rows"]:
+        r["bootstrap_id"] = -1
+        rows.append(r)
+    scores = np.asarray(scores, dtype=float)
     for b in range(n_bootstrap):
-        boot_idx_parts = []
-        for s_idx in strata_indices:
-            if len(s_idx) == 0:
-                continue
-            sample = rng.choice(s_idx, size=len(s_idx), replace=True)
-            boot_idx_parts.append(sample)
-        boot_idx = np.concatenate(boot_idx_parts)
+        rng = np.random.default_rng(seed + b)
+        idx = design_bootstrap_indices(n, rng, strata)
+        res_b = evaluate_all(scores[idx], y[idx], a[idx], protected_groups,
+                             seed=seed + b, methods=methods, ocf_c=ocf_c,
+                             ocf_target_aggregate_rate=ocf_target_aggregate_rate)
+        for r in res_b["rows"]:
+            r["bootstrap_id"] = b
+            rows.append(r)
+    return rows
 
-        res_b = evaluate_all(
-            scores[boot_idx],
-            y[boot_idx],
-            a[boot_idx],
-            protected_groups=protected_groups,
-            seed=int(rng.integers(2**31)),
-            methods=methods,
-            ocf_c=ocf_c,
-            ocf_target_aggregate_rate=ocf_target_aggregate_rate,
-        )
-        for row in res_b["rows"]:
-            row["bootstrap_id"] = b
-            out_rows.append(row)
 
-    return out_rows
+def percentile_ci(values: np.ndarray, level: float = 0.95) -> tuple[float, float]:
+    v = np.asarray(values, float)
+    v = v[np.isfinite(v)]
+    if len(v) == 0:
+        return float("nan"), float("nan")
+    lo = (1 - level) / 2
+    return float(np.quantile(v, lo)), float(np.quantile(v, 1 - lo))
+
+
+def bootstrap_p_value(diffs: np.ndarray) -> float:
+    """Two-sided bootstrap p-value for H0: difference = 0.
+
+    ``p = min(1, 2 * (1 + #{d <= 0 or d >= 0, the smaller tail}) / (B + 1))``.
+    The smallest attainable value is ``2 / (B + 1)``; with B = 1000 it is
+    about 0.002, so results must not be reported as ``p < 0.001``.
+    """
+    d = np.asarray(diffs, float)
+    d = d[np.isfinite(d)]
+    B = len(d)
+    if B == 0:
+        return float("nan")
+    tail = min(int(np.sum(d <= 0)), int(np.sum(d >= 0)))
+    return float(min(1.0, 2.0 * (1 + tail) / (B + 1)))

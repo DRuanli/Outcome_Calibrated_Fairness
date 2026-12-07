@@ -4,8 +4,9 @@ ocf: Outcome-Calibrated Fairness for binary classification.
 Reference implementation of the post-processing algorithms and
 fairness metrics from:
 
-    [Authors] (2026). Outcome-Calibrated Fairness for HIV Risk
-    Prediction in High-Disparity Populations.
+    Outcome-calibrated fairness: a base-rate-aware criterion for
+    equitable HIV-screening decision support under heterogeneous
+    disease burden (manuscript under review).
 
 Quick start
 -----------
@@ -24,7 +25,8 @@ Module layout
 - ``ocf.postprocess``    : Algorithm 1 (OCF), DP, EO, calibration, unmitigated
 - ``ocf.eo_hardt``       : reference Hardt-Price-Srebro EO (LP-based, randomized)
 - ``ocf.sensitivity``    : screening-multiplier sweeps for the c parameter
-- ``ocf.evaluation``     : multi-method comparison harness with stratified bootstrap
+- ``ocf.evaluation``     : cross-fitted comparison harness, weighted metrics,
+                           design-based bootstrap
 - ``ocf.theory``         : helpers for verifying MLR (A2') and Bayes-optimal rates
 
 All numeric routines vectorize over arrays. Group-by-group operations use
@@ -67,7 +69,15 @@ from ocf.eo_hardt import (
     predict_eo_hardt,
     EOHardtResult,
 )
-from ocf.evaluation import evaluate_all
+from ocf.evaluation import (
+    evaluate_all,
+    evaluate_cross_fitted,
+    fit_methods,
+    predict_methods,
+    fit_ocf_external,
+    metrics_row,
+    bootstrap_fixed_predictions,
+)
 
 __all__ = [
     "__version__",
@@ -100,4 +110,10 @@ __all__ = [
     "UnmitResult",
     # harness
     "evaluate_all",
+    "evaluate_cross_fitted",
+    "fit_methods",
+    "predict_methods",
+    "fit_ocf_external",
+    "metrics_row",
+    "bootstrap_fixed_predictions",
 ]
