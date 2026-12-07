@@ -1,539 +1,186 @@
 #!/usr/bin/env python3
 """
-Benchmark OCF against Fairlearn, AIF360, and Aequitas.
+Benchmark against third-party fairness methods (Table 4), cross-fitted.
 
-This script directly fits and evaluates the same dataset under:
+Every method sees exactly the same outer folds as 03_train_and_audit.py
+(repeat 0) and is evaluated only on the held-out outer fold.
 
-  - **OCF**          (our method, ``ocf.fit_ocf``)
-  - **Fairlearn**    ``ThresholdOptimizer(constraints='demographic_parity')``
-                     and ``constraints='equalized_odds'``,
-                     ``ExponentiatedGradient(DemographicParity())``
-  - **AIF360**       ``Reweighing`` preprocessor + LogisticRegression,
-                     ``EqOddsPostprocessing``
-  - **Aequitas**     audit report on baseline scores (Aequitas is an
-                     auditing-only library; we report its disparity
-                     metrics on the *same* unmitigated, DP-mitigated,
-                     and OCF-mitigated predictions for cross-validation
-                     of our DPD/EOD/OCF-violation computations).
+Methods
+-------
+ocf: Unmitigated, DP, EO, Calibration, OCF
+    from scores_<model>.parquet (fitting scores = inner out-of-fold).
+fairlearn ThresholdOptimizer (DP and EO constraints)
+    fitted on the same inner out-of-fold scores (prefit pass-through
+    estimator), objective = accuracy (the library default). Fairlearn
+    chooses its own operating point, so its screening budget differs
+    from the matched budget of the ocf rows; the selection rate is
+    reported in every row and differences in TPR must be read together
+    with it.
+fairlearn ExponentiatedGradient (DP), logistic regression base learner
+    (in-processing; trained on the outer-training portion). Optional,
+    slow on the full sample (--with-expgrad).
+Reweighing (Kamiran and Calders, 2012) + logistic regression
+    instance weights P(A)P(Y)/P(A,Y); decisions at the matched budget
+    using inner out-of-fold scores, and at the 0.5 default.
 
-Outputs ``benchmark_<MODEL>.csv`` with per-method metrics from each
-library, suitable for the paper's "OCF vs industry tools" comparison
-table (proposed as Appendix Table A4).
-
-Dependencies
-------------
-- fairlearn >= 0.10
-- aif360    >= 0.6  (also pulls in tensorflow as optional)
-- aequitas  >= 1.0
-
-Install with:
-    pip install fairlearn aif360 aequitas
-
-If any library is missing, the script skips its rows and prints a
-warning. The OCF rows are always produced regardless.
+All metric rows are computed by ``ocf.evaluation.metrics_row``; they are
+cross-checked against ``fairlearn.metrics`` for DPD and EOD.
 
 Usage
 -----
-    python 06_benchmark_libraries.py --data data/brfss_2024_clean.parquet
+    python 06_benchmark_libraries.py --data data/brfss_2024_clean.parquet \\
+        --results-dir results --model XGBoost
 """
 from __future__ import annotations
 
 import argparse
 import sys
-import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
-from sklearn.impute import SimpleImputer
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import roc_auc_score
-from sklearn.model_selection import StratifiedKFold, train_test_split
-from sklearn.neural_network import MLPClassifier
+from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-warnings.filterwarnings("ignore")
-
-HERE = Path(__file__).resolve().parent
-for cand in (HERE.parent, HERE.parent.parent, Path.cwd()):
-    if (cand / "ocf" / "__init__.py").exists():
-        sys.path.insert(0, str(cand))
-        break
-
-import ocf  # noqa: E402
-
-# Optional library imports — fail gracefully
-try:
-    import fairlearn  # noqa: F401
-    from fairlearn.postprocessing import ThresholdOptimizer
-    from fairlearn.reductions import (
-        ExponentiatedGradient,
-        DemographicParity as FL_DemographicParity,
-    )
-    HAVE_FAIRLEARN = True
-except ImportError as e:
-    print(f"[fairlearn] not installed: {e}")
-    HAVE_FAIRLEARN = False
-
-try:
-    from aif360.datasets import BinaryLabelDataset
-    from aif360.algorithms.preprocessing import Reweighing
-    from aif360.algorithms.postprocessing import EqOddsPostprocessing
-    HAVE_AIF360 = True
-except ImportError as e:
-    print(f"[aif360] not installed: {e}")
-    HAVE_AIF360 = False
-
-try:
-    from aequitas.group import Group
-    from aequitas.bias import Bias
-    HAVE_AEQUITAS = True
-except ImportError as e:
-    print(f"[aequitas] not installed: {e}")
-    HAVE_AEQUITAS = False
+from _shared import PREDICTORS, TARGET, iter_folds, load_analytic, make_preprocessor
+from ocf.evaluation import evaluate_cross_fitted, metrics_row
+from ocf.postprocess import _quantile_threshold
 
 
-NUMERIC = [
-    "male", "has_insurance", "regular_provider", "cost_barrier",
-    "binge_drink", "current_smoker", "heavy_drink", "meets_aerobic",
-    "gen_health", "diabetes", "metro",
-]
-CATEGORICAL = ["age_group", "education", "income", "marital", "region"]
-TARGET = "hiv_tested_ever"
+class ScorePassThrough(BaseEstimator, ClassifierMixin):
+    """Pre-fitted estimator whose input is the risk score itself."""
+
+    def fit(self, X, y=None):
+        self.classes_ = np.array([0, 1])
+        return self
+
+    def predict_proba(self, X):
+        s = np.asarray(X, dtype=float).ravel()
+        return np.column_stack([1 - s, s])
+
+    def predict(self, X):
+        return (np.asarray(X, dtype=float).ravel() >= 0.5).astype(int)
 
 
-def make_preprocessor(num_used: list, cat_used: list) -> ColumnTransformer:
-    return ColumnTransformer([
-        ("num", Pipeline([
-            ("impute", SimpleImputer(strategy="median")),
-            ("scale", StandardScaler()),
-        ]), num_used),
-        ("cat", Pipeline([
-            ("impute", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-        ]), cat_used),
-    ])
+def reweighing_weights(y: np.ndarray, a: np.ndarray) -> np.ndarray:
+    w = np.empty(len(y))
+    for g in np.unique(a):
+        for v in (0, 1):
+            m = (a == g) & (y == v)
+            if m.any():
+                w[m] = (np.mean(a == g) * np.mean(y == v)) / np.mean(m)
+    return w
 
 
-def train_and_score(X_tr, y_tr, X_te, num_used, cat_used, model_name, seed):
-    if model_name == "LogisticRegression":
-        clf = LogisticRegression(max_iter=500, random_state=seed)
-    elif model_name == "RandomForest":
-        clf = RandomForestClassifier(
-            n_estimators=200, max_depth=12, min_samples_leaf=20,
-            n_jobs=-1, random_state=seed,
-        )
-    elif model_name == "MLP":
-        clf = MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=200,
-                            early_stopping=True, random_state=seed)
-    elif model_name == "XGBoost":
-        from xgboost import XGBClassifier
-        clf = XGBClassifier(n_estimators=200, max_depth=6, learning_rate=0.1,
-                            n_jobs=-1, random_state=seed, verbosity=0)
-    else:
-        raise ValueError(model_name)
-    pipe = Pipeline([("pre", make_preprocessor(num_used, cat_used)),
-                     ("clf", clf)])
-    pipe.fit(X_tr, y_tr)
-    return pipe, pipe.predict_proba(X_te)[:, 1]
+def lr_pipe(seed: int) -> Pipeline:
+    return Pipeline([("pre", make_preprocessor()),
+                     ("clf", LogisticRegression(max_iter=1000, random_state=seed))])
 
-
-def metrics_row(method: str, library: str, y_hat: np.ndarray,
-                y: np.ndarray, a: np.ndarray, high_g: str) -> dict:
-    """Compute standardized metrics for a given (library, method, y_hat)."""
-    from ocf.metrics import (
-        demographic_parity_difference,
-        equalized_odds_difference,
-        ocf_violation,
-        true_positive_rate,
-        false_positive_rate,
-        selection_rate,
-        base_rate,
-    )
-    return {
-        "library": library,
-        "method": method,
-        "accuracy": float(np.mean(y_hat == y)),
-        "DPD": demographic_parity_difference(y_hat, a),
-        "EOD": equalized_odds_difference(y_hat, y, a),
-        "OCF_violation": ocf_violation(y_hat, y, a),
-        f"TPR_{high_g}": true_positive_rate(y_hat, y, a, high_g),
-        f"FPR_{high_g}": false_positive_rate(y_hat, y, a, high_g),
-        f"rho_{high_g}": selection_rate(y_hat, a, high_g),
-        f"pi_{high_g}": base_rate(y, a, high_g),
-    }
-
-
-# =============================================================================
-# Per-library evaluation
-# =============================================================================
-
-def evaluate_ocf_ours(scores_tr, y_tr, a_tr, scores_te, y_te, a_te,
-                      high_g) -> list[dict]:
-    """Our OCF implementation, plus our DP and unmitigated baselines."""
-    rows: list[dict] = []
-    # OCF
-    fit = ocf.fit_ocf(scores_tr, a_tr, y_tr)
-    yhat = ocf.predict_ocf(scores_te, a_te, fit)
-    rows.append(metrics_row("OCF", "ocf (ours)", yhat, y_te, a_te, high_g))
-    # Our DP
-    fit = ocf.fit_dp(scores_tr, a_tr, y=y_tr)
-    yhat = ocf.predict_dp(scores_te, a_te, fit)
-    rows.append(metrics_row("DP", "ocf (ours)", yhat, y_te, a_te, high_g))
-    # Our EO
-    fit = ocf.fit_eo_hardt(scores_tr, a_tr, y_tr)
-    yhat = ocf.predict_eo_hardt(scores_te, a_te, fit, seed=0)
-    rows.append(metrics_row("EO (HPS)", "ocf (ours)", yhat, y_te, a_te, high_g))
-    # Unmitigated
-    fit = ocf.fit_unmitigated(scores_tr, y_tr)
-    yhat = ocf.predict_unmitigated(scores_te, fit)
-    rows.append(metrics_row("Unmitigated", "ocf (ours)", yhat, y_te, a_te, high_g))
-    return rows
-
-
-def evaluate_fairlearn(
-    scores_tr, y_tr, a_tr, scores_te, y_te, a_te,
-    X_tr, X_te, pipe_trained, high_g,
-) -> list[dict]:
-    """Fairlearn ThresholdOptimizer for DP and EO, plus
-    ExponentiatedGradient(DP)."""
-    rows: list[dict] = []
-    if not HAVE_FAIRLEARN:
-        return rows
-
-    # ThresholdOptimizer DP (post-processing). Fits on validation scores.
-    # The 'estimator' arg is required but bypassed via prefit; we use a
-    # custom callable to inject scores instead of refitting.
-    try:
-        to_dp = ThresholdOptimizer(
-            estimator=pipe_trained,
-            constraints="demographic_parity",
-            prefit=True,
-            predict_method="predict_proba",
-        )
-        to_dp.fit(X_tr, y_tr, sensitive_features=a_tr)
-        yhat = to_dp.predict(X_te, sensitive_features=a_te).astype(int)
-        rows.append(metrics_row("DP (ThresholdOpt)", "fairlearn",
-                                yhat, y_te, a_te, high_g))
-    except Exception as e:
-        print(f"  [fairlearn DP] failed: {e}")
-
-    # ThresholdOptimizer EO
-    try:
-        to_eo = ThresholdOptimizer(
-            estimator=pipe_trained,
-            constraints="equalized_odds",
-            prefit=True,
-            predict_method="predict_proba",
-        )
-        to_eo.fit(X_tr, y_tr, sensitive_features=a_tr)
-        yhat = to_eo.predict(X_te, sensitive_features=a_te).astype(int)
-        rows.append(metrics_row("EO (ThresholdOpt)", "fairlearn",
-                                yhat, y_te, a_te, high_g))
-    except Exception as e:
-        print(f"  [fairlearn EO] failed: {e}")
-
-    # ExponentiatedGradient (in-processing); use a simple LR base estimator
-    # to keep runtime manageable. ExpGrad fits a full mitigated model.
-    try:
-        base = LogisticRegression(max_iter=500, solver="lbfgs", n_jobs=-1)
-        # Build a one-hot-encoded design matrix for ExpGrad (it needs
-        # a sklearn estimator, not a Pipeline that includes column
-        # transformers + sensitive features in one shot).
-        pre = make_preprocessor(
-            [c for c in NUMERIC if c in X_tr.columns],
-            [c for c in CATEGORICAL if c in X_tr.columns],
-        )
-        Xtr_mat = pre.fit_transform(X_tr)
-        Xte_mat = pre.transform(X_te)
-        eg = ExponentiatedGradient(base, constraints=FL_DemographicParity(),
-                                    max_iter=20, eps=0.01)
-        eg.fit(Xtr_mat, y_tr, sensitive_features=a_tr)
-        yhat = eg.predict(Xte_mat).astype(int)
-        rows.append(metrics_row("ExpGrad (DP)", "fairlearn",
-                                yhat, y_te, a_te, high_g))
-    except Exception as e:
-        print(f"  [fairlearn ExpGrad] failed: {e}")
-    return rows
-
-
-def evaluate_aif360(
-    X_tr, y_tr, a_tr, X_te, y_te, a_te,
-    num_used, cat_used, high_g,
-) -> list[dict]:
-    """AIF360 Reweighing (pre-processing) + LogisticRegression and
-    EqOddsPostprocessing."""
-    rows: list[dict] = []
-    if not HAVE_AIF360:
-        return rows
-
-    # AIF360 needs a BinaryLabelDataset: pandas DataFrame with the
-    # protected attribute and label as separate columns. We encode
-    # race_eth as integers 0..K-1.
-    groups = sorted(list(set(a_tr) | set(a_te)))
-    a_map = {g: i for i, g in enumerate(groups)}
-    a_tr_int = np.array([a_map[g] for g in a_tr])
-    a_te_int = np.array([a_map[g] for g in a_te])
-
-    # For AIF360 we need to bring features into a numeric design matrix.
-    # Use our preprocessor without scaling for the test of Reweighing.
-    pre = make_preprocessor(num_used, cat_used)
-    X_tr_mat = pre.fit_transform(X_tr)
-    X_te_mat = pre.transform(X_te)
-
-    # Reweighing requires "privileged_groups" and "unprivileged_groups"
-    # specified as a list of dicts. Use the highest-burden group as
-    # unprivileged in the sense "we want to make sure it isn't
-    # disadvantaged".
-    pi_per_group = {g: float(np.mean(y_tr[a_tr == g])) for g in groups}
-    high_int = a_map[high_g]
-    low_g = min(pi_per_group, key=pi_per_group.get)
-    low_int = a_map[low_g]
-    privileged = [{"race": low_int}]
-    unprivileged = [{"race": high_int}]
-
-    feat_cols = [f"f{i}" for i in range(X_tr_mat.shape[1])]
-    df_tr = pd.DataFrame(X_tr_mat, columns=feat_cols)
-    df_tr["race"] = a_tr_int
-    df_tr["y"] = y_tr
-    df_te = pd.DataFrame(X_te_mat, columns=feat_cols)
-    df_te["race"] = a_te_int
-    df_te["y"] = y_te
-
-    bld_tr = BinaryLabelDataset(
-        df=df_tr, label_names=["y"], protected_attribute_names=["race"],
-        favorable_label=1, unfavorable_label=0,
-    )
-    bld_te = BinaryLabelDataset(
-        df=df_te, label_names=["y"], protected_attribute_names=["race"],
-        favorable_label=1, unfavorable_label=0,
-    )
-
-    # Reweighing
-    try:
-        rw = Reweighing(unprivileged_groups=unprivileged,
-                        privileged_groups=privileged)
-        bld_tr_rw = rw.fit_transform(bld_tr)
-        clf = LogisticRegression(max_iter=500, solver="lbfgs", n_jobs=-1)
-        clf.fit(X_tr_mat, y_tr, sample_weight=bld_tr_rw.instance_weights)
-        yhat = clf.predict(X_te_mat).astype(int)
-        rows.append(metrics_row("Reweighing+LR", "aif360",
-                                yhat, y_te, a_te, high_g))
-    except Exception as e:
-        print(f"  [aif360 Reweighing] failed: {e}")
-
-    # EqOddsPostprocessing (needs scores on validation; we use the
-    # in-sample LR predictions on train for fitting, val for evaluation.)
-    try:
-        clf = LogisticRegression(max_iter=500, solver="lbfgs", n_jobs=-1)
-        clf.fit(X_tr_mat, y_tr)
-        scores_tr = clf.predict_proba(X_tr_mat)[:, 1]
-        scores_te = clf.predict_proba(X_te_mat)[:, 1]
-        bld_tr_scored = bld_tr.copy(deepcopy=True)
-        bld_tr_scored.scores = scores_tr.reshape(-1, 1)
-        bld_te_scored = bld_te.copy(deepcopy=True)
-        bld_te_scored.scores = scores_te.reshape(-1, 1)
-        eq = EqOddsPostprocessing(
-            unprivileged_groups=unprivileged,
-            privileged_groups=privileged,
-            seed=42,
-        )
-        eq.fit(bld_tr, bld_tr_scored)
-        bld_te_pp = eq.predict(bld_te_scored)
-        yhat = bld_te_pp.labels.flatten().astype(int)
-        rows.append(metrics_row("EqOddsPostproc", "aif360",
-                                yhat, y_te, a_te, high_g))
-    except Exception as e:
-        print(f"  [aif360 EqOddsPostproc] failed: {e}")
-    return rows
-
-
-def evaluate_aequitas(
-    method_to_yhats: dict[str, np.ndarray],
-    y_te: np.ndarray, a_te: np.ndarray, high_g: str,
-) -> list[dict]:
-    """Aequitas audit on the same predictions our other libraries produce.
-    Aequitas is auditing-only, so we feed it each method's y_hat and
-    record the disparity metrics it reports."""
-    rows: list[dict] = []
-    if not HAVE_AEQUITAS:
-        return rows
-    for method, yhat in method_to_yhats.items():
-        try:
-            df = pd.DataFrame({
-                "score": yhat.astype(int),
-                "label_value": y_te.astype(int),
-                "race": a_te,
-            })
-            g = Group()
-            xtab, _ = g.get_crosstabs(df)
-            bias = Bias()
-            bias_ref = bias.get_disparity_predefined_groups(
-                xtab, original_df=df,
-                ref_groups_dict={"race": high_g},
-                alpha=0.05,
-            )
-            # Headline disparity: PPR (predicted positive rate) disparity
-            # across groups
-            pprs = xtab[xtab["attribute_name"] == "race"][
-                ["attribute_value", "ppr"]
-            ]
-            ppr_max = float(pprs["ppr"].max())
-            ppr_min = float(pprs["ppr"].min())
-            row = {
-                "library": "aequitas",
-                "method": method,
-                "accuracy": float(np.mean(yhat == y_te)),
-                "DPD": ppr_max - ppr_min,
-                "EOD": float("nan"),  # aequitas doesn't report this directly
-                "OCF_violation": float("nan"),
-                f"TPR_{high_g}": float(
-                    xtab[(xtab["attribute_value"] == high_g)]["tpr"].iloc[0]
-                ),
-            }
-            rows.append(row)
-        except Exception as e:
-            print(f"  [aequitas {method}] failed: {e}")
-    return rows
-
-
-# =============================================================================
-# Main
-# =============================================================================
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default="./data/brfss_2024_clean.parquet")
-    ap.add_argument("--model", default="XGBoost",
-                    choices=["LogisticRegression", "RandomForest", "MLP", "XGBoost"])
-    ap.add_argument("--out-dir", default="./results")
-    ap.add_argument("--test-frac", type=float, default=0.3)
+    ap.add_argument("--results-dir", default="./results")
+    ap.add_argument("--model", default="XGBoost")
+    ap.add_argument("--protected", default="race_eth")
+    ap.add_argument("--with-expgrad", action="store_true")
+    ap.add_argument("--inner-folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--sample-frac", type=float, default=1.0)
     args = ap.parse_args()
 
-    print(f"[load] {args.data}")
-    df = pd.read_parquet(args.data).dropna(subset=[TARGET])
-    print(f"  shape: {df.shape}")
-
-    num_used = [c for c in NUMERIC if c in df.columns]
-    cat_used = [c for c in CATEGORICAL if c in df.columns]
-    X = df[num_used + cat_used].copy()
+    res = Path(args.results_dir)
+    df = load_analytic(args.data, args.protected, args.sample_frac)
+    X = df[PREDICTORS]
     y = df[TARGET].astype(int).to_numpy()
-    a = df["race_eth"].astype(str).to_numpy()
+    a = df[args.protected].astype(str).to_numpy()
+    groups = sorted(np.unique(a))
+    scores = pd.read_parquet(res / f"scores_{args.model}.parquet")
+    scores = scores[scores["repeat"] == 0]
 
-    groups = sorted(list(np.unique(a)))
-    pi_emp = {g: float(np.mean(y[a == g])) for g in groups}
-    high_g = max(pi_emp, key=pi_emp.get)
-    print(f"  high-burden group: {high_g}")
+    try:
+        from fairlearn.postprocessing import ThresholdOptimizer
+        from fairlearn.reductions import DemographicParity, ExponentiatedGradient
+        from fairlearn.metrics import (demographic_parity_difference as fl_dpd,
+                                       equalized_odds_difference as fl_eod)
+        have_fl = True
+    except ImportError:
+        print("[fairlearn] not installed: fairlearn rows skipped")
+        have_fl = False
 
-    # Train/test split
-    X_tr, X_te, y_tr, y_te, a_tr, a_te = train_test_split(
-        X, y, a, test_size=args.test_frac, stratify=y, random_state=args.seed
-    )
-    print(f"  train: {len(X_tr)}  test: {len(X_te)}")
+    rows, checks = [], []
+    for r, k, fid, fs, eid, es in iter_folds(scores):
+        print(f"  fold {k}")
+        yf, af, ye, ae = y[fid], a[fid], y[eid], a[eid]
+        budget = float(yf.mean())
 
-    # Train base model on train; produce scores on train (for fitting
-    # post-processors) and test (for evaluation).
-    print(f"[train] {args.model}")
-    pipe, scores_te = train_and_score(
-        X_tr, y_tr, X_te, num_used, cat_used, args.model, seed=args.seed
-    )
-    scores_tr = pipe.predict_proba(X_tr)[:, 1]
-    auroc_te = roc_auc_score(y_te, scores_te)
-    print(f"  AUROC (test): {auroc_te:.4f}")
+        out = evaluate_cross_fitted(fs, yf, af, es, ye, ae, groups, seed=args.seed + k)
+        for row in out["rows"]:
+            rows.append(row | {"library": "ocf", "fold": k})
+        if have_fl:
+            for m in ("DP", "OCF"):
+                yh = out["preds"][m]
+                checks.append({"fold": k, "method": m,
+                               "DPD_ocf": metrics_row(m, yh, ye, ae, groups)["DPD"],
+                               "DPD_fairlearn": fl_dpd(ye, yh, sensitive_features=ae),
+                               "EOD_ocf": metrics_row(m, yh, ye, ae, groups)["EOD"],
+                               "EOD_fairlearn": fl_eod(ye, yh, sensitive_features=ae)})
 
-    all_rows: list[dict] = []
+        if have_fl:
+            for cons, name in (("demographic_parity", "ThresholdOptimizer(DP)"),
+                               ("equalized_odds", "ThresholdOptimizer(EO)")):
+                to = ThresholdOptimizer(estimator=ScorePassThrough().fit(None),
+                                        constraints=cons, objective="accuracy_score",
+                                        prefit=True, predict_method="predict_proba")
+                to.fit(fs.reshape(-1, 1), yf, sensitive_features=af)
+                yh = np.asarray(to.predict(es.reshape(-1, 1), sensitive_features=ae,
+                                           random_state=args.seed + k)).astype(int)
+                rows.append(metrics_row(name, yh, ye, ae, groups) |
+                            {"library": "fairlearn", "fold": k})
+            if args.with_expgrad:
+                eg = ExponentiatedGradient(lr_pipe(args.seed), constraints=DemographicParity(),
+                                           sample_weight_name="clf__sample_weight")
+                eg.fit(X.iloc[fid], yf, sensitive_features=af)
+                yh = np.asarray(eg.predict(X.iloc[eid], random_state=args.seed + k)).astype(int)
+                rows.append(metrics_row("ExponentiatedGradient(DP)+LR", yh, ye, ae, groups) |
+                            {"library": "fairlearn", "fold": k})
 
-    # 1. Our methods (OCF, DP, EO, unmitigated)
-    print("\n[evaluate] ocf (ours)")
-    our_rows = evaluate_ocf_ours(scores_tr, y_tr, a_tr,
-                                  scores_te, y_te, a_te, high_g)
-    all_rows.extend(our_rows)
-    for r in our_rows:
-        print(f"  {r['method']:<30} acc={r['accuracy']:.4f} "
-              f"DPD={r['DPD']:.4f} OCFviol={r['OCF_violation']:.4f}")
+        # Reweighing + LR, inner out-of-fold scores for a matched budget
+        w_f = reweighing_weights(yf, af)
+        inner = StratifiedKFold(args.inner_folds, shuffle=True, random_state=args.seed + k)
+        s_fit = np.empty(len(fid))
+        for itr, iva in inner.split(X.iloc[fid], yf):
+            p = lr_pipe(args.seed).fit(X.iloc[fid[itr]], yf[itr], clf__sample_weight=w_f[itr])
+            s_fit[iva] = p.predict_proba(X.iloc[fid[iva]])[:, 1]
+        p = lr_pipe(args.seed).fit(X.iloc[fid], yf, clf__sample_weight=w_f)
+        s_ev = p.predict_proba(X.iloc[eid])[:, 1]
+        t = _quantile_threshold(s_fit, budget)
+        rows.append(metrics_row("Reweighing+LR (matched budget)", (s_ev >= t).astype(int),
+                                ye, ae, groups) | {"library": "reweighing", "fold": k})
+        rows.append(metrics_row("Reweighing+LR (t=0.5)", (s_ev >= 0.5).astype(int),
+                                ye, ae, groups) | {"library": "reweighing", "fold": k})
 
-    # 2. Fairlearn
-    print("\n[evaluate] fairlearn")
-    fl_rows = evaluate_fairlearn(
-        scores_tr, y_tr, a_tr, scores_te, y_te, a_te,
-        X_tr, X_te, pipe, high_g,
-    )
-    all_rows.extend(fl_rows)
-    for r in fl_rows:
-        print(f"  {r['method']:<30} acc={r['accuracy']:.4f} "
-              f"DPD={r['DPD']:.4f} OCFviol={r['OCF_violation']:.4f}")
-
-    # 3. AIF360
-    print("\n[evaluate] aif360")
-    aif_rows = evaluate_aif360(X_tr, y_tr, a_tr, X_te, y_te, a_te,
-                                num_used, cat_used, high_g)
-    all_rows.extend(aif_rows)
-    for r in aif_rows:
-        print(f"  {r['method']:<30} acc={r['accuracy']:.4f} "
-              f"DPD={r['DPD']:.4f} OCFviol={r['OCF_violation']:.4f}")
-
-    # 4. Aequitas — audit our methods' predictions
-    method_yhats = {
-        r["method"]: None for r in our_rows
-    }
-    if HAVE_AEQUITAS:
-        method_yhats = {}
-        # Re-derive y_hats for OCF/DP/Unmit
-        method_yhats["OCF"] = ocf.predict_ocf(
-            scores_te, a_te,
-            ocf.fit_ocf(scores_tr, a_tr, y_tr),
-        )
-        method_yhats["DP"] = ocf.predict_dp(
-            scores_te, a_te,
-            ocf.fit_dp(scores_tr, a_tr, y=y_tr),
-        )
-        method_yhats["Unmitigated"] = ocf.predict_unmitigated(
-            scores_te,
-            ocf.fit_unmitigated(scores_tr, y_tr),
-        )
-        print("\n[evaluate] aequitas (auditing our predictions)")
-        aeq_rows = evaluate_aequitas(method_yhats, y_te, a_te, high_g)
-        all_rows.extend(aeq_rows)
-        for r in aeq_rows:
-            print(f"  {r['method']:<30} acc={r['accuracy']:.4f} "
-                  f"DPD={r['DPD']:.4f}")
-
-    # Save and summary
-    out_df = pd.DataFrame(all_rows)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"benchmark_{args.model}.csv"
-    out_df.to_csv(out_path, index=False)
-    print(f"\n  saved: {out_path}")
-
-    print("\n" + "=" * 90)
-    print(f"BENCHMARK SUMMARY  ({args.model},  high-burden: {high_g})")
-    print("=" * 90)
-    print(f"{'Library':<14} {'Method':<28} {'Acc':>7} {'DPD':>7} "
-          f"{'EOD':>7} {'OCFv':>7} {'TPR_h':>7}")
-    for _, r in out_df.iterrows():
-        print(f"{r['library']:<14} {r['method']:<28} "
-              f"{r['accuracy']:>7.4f} {r['DPD']:>7.4f} {r['EOD']:>7.4f} "
-              f"{r.get('OCF_violation', np.nan):>7.4f} "
-              f"{r.get(f'TPR_{high_g}', np.nan):>7.4f}")
-
-    # Cross-check: ocf.fit_dp ≡ fairlearn ThresholdOptimizer(DP)
-    print("\n[sanity] ocf.fit_dp should give same DPD as fairlearn ThresholdOpt(DP)")
-    ocf_dp = out_df[(out_df["library"] == "ocf (ours)") &
-                    (out_df["method"] == "DP")]
-    fl_dp = out_df[(out_df["library"] == "fairlearn") &
-                   (out_df["method"] == "DP (ThresholdOpt)")]
-    if len(ocf_dp) and len(fl_dp):
-        print(f"  ocf DP DPD       = {float(ocf_dp.iloc[0]['DPD']):.6f}")
-        print(f"  fairlearn DP DPD = {float(fl_dp.iloc[0]['DPD']):.6f}")
-        gap = abs(float(ocf_dp.iloc[0]['DPD']) - float(fl_dp.iloc[0]['DPD']))
-        ok = "✓" if gap < 1e-2 else "⚠"
-        print(f"  agreement: {ok}  (gap={gap:.4f})")
+    det = pd.DataFrame(rows)
+    det["model"] = args.model
+    det.to_csv(res / f"benchmark_{args.model}_folds.csv", index=False)
+    num = [c for c in det.columns if c not in ("method", "library", "model", "fold")
+           and pd.api.types.is_numeric_dtype(det[c])]
+    summ = det.groupby(["library", "method"])[num].agg(["mean", "std"])
+    summ.columns = [f"{c}_{s}" for c, s in summ.columns]
+    summ.reset_index().to_csv(res / f"benchmark_{args.model}.csv", index=False)
+    if checks:
+        ck = pd.DataFrame(checks)
+        ck.to_csv(res / f"benchmark_{args.model}_metric_crosscheck.csv", index=False)
+        diff = max((ck["DPD_ocf"] - ck["DPD_fairlearn"]).abs().max(),
+                   (ck["EOD_ocf"] - ck["EOD_fairlearn"]).abs().max())
+        print(f"[cross-check] max |ocf - fairlearn| for DPD/EOD: {diff:.2e}")
+    high = max(groups, key=lambda g: y[a == g].mean())
+    show = ["library", "method", "selection_rate_mean", "accuracy_mean",
+            f"rho_{high}_mean", f"TPR_{high}_mean", "TPR_range_mean", "DPD_mean"]
+    print(summ.reset_index()[show].round(4).to_string(index=False))
     return 0
 
 

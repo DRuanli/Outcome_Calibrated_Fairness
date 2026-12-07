@@ -176,7 +176,8 @@ def fit_methods(
         Default: the (weighted) base rate of ``y``.
     ocf_c : float, optional
         Fixed OCF multiplier (sensitivity analysis). When given, OCF's
-        aggregate selection rate is ``c * sum_a w_a pi_a``.
+        aggregate selection rate is ``c * sum_a w_a pi_a`` and, unless
+        ``budget`` is given, every comparator gets that same budget.
     ocf_pi : mapping, optional
         External base rates per group (e.g., surveillance data). When
         given, OCF targets ``rho_a = c * ocf_pi[a]`` with ``c`` chosen
@@ -193,6 +194,9 @@ def fit_methods(
     sw = None if sample_weight is None else np.asarray(sample_weight, float)
     if budget is None:
         budget = float(np.mean(y)) if sw is None else float(np.sum(sw * y) / np.sum(sw))
+        if ocf_c is not None:
+            # matched budget: every comparator screens as many as OCF(c)
+            budget = min(1.0, float(ocf_c) * budget)
 
     fits: dict[str, Any] = {}
     if "Unmitigated" in methods:
