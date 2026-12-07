@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ocf"
-version = "1.0.0"
+version = "1.1.0"
 description = "Outcome-Calibrated Fairness for binary classification"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -52,8 +52,9 @@ xgboost = [
 # For the third-party-library benchmark script (scripts/06_benchmark_libraries.py)
 benchmark = [
     "fairlearn>=0.10",
-    "aif360>=0.6",
-    "aequitas>=1.0",
+]
+figures = [
+    "matplotlib>=3.7",
 ]
 # Running unit tests
 test = [
@@ -62,13 +63,12 @@ test = [
 ]
 # Everything (recommended for development)
 all = [
-    "ocf[data,xgboost,benchmark,test]",
+    "ocf[data,xgboost,benchmark,figures,test]",
 ]
 
 [project.urls]
-"Homepage" = "https://github.com/[USERNAME]/ocf"
-"Bug Tracker" = "https://github.com/[USERNAME]/ocf/issues"
-"Paper" = "https://[journal-url-when-published]"
+"Homepage" = "https://github.com/DRuanli/Outcome_Calibrated_Fairness"
+"Bug Tracker" = "https://github.com/DRuanli/Outcome_Calibrated_Fairness/issues"
 
 [tool.setuptools]
 packages = ["ocf"]

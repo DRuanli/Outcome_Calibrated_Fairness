@@ -7,6 +7,62 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.1.0] — 2026-12-07 (PLOS ONE revision R1)
+
+### Fixed (these change reported results)
+
+- **Evaluation leakage.** Post-processing thresholds and base rates were
+  fitted on the same data used to evaluate them (Tables 2-3), and the
+  library benchmark (Table 4) fitted them on in-sample training scores.
+  All analyses now use nested cross-fitting (`scripts/_shared.py`,
+  `ocf.evaluate_cross_fitted`). `ocf.evaluate_all` is kept only as an
+  in-sample diagnostic.
+- **Calibration comparator** used a fixed 0.5 cut-off and therefore a
+  different screening budget; it now matches the budget of the other
+  methods (`fit_calibration(..., target_rate=...)`). The 0.5 version is
+  still reported as `Calibration_t0.5`.
+- **Predictor set.** The 2024 models silently ran with 13 of 16
+  predictors because three source variables were renamed or absent.
+  Both years now use the same 15 predictors and preprocessing stops on
+  any missing variable.
+- **Coding errors in preprocessing.** `_AGEG5YR` code 7 (50-54 years)
+  was binned as 35-49; `DIABETE4` code 2 was coded as no diabetes and
+  code 3 (no) as missing; territories had no region.
+- **MEPS outcome.** `ADBLDS42` is a home blood stool test, not lab
+  utilisation, and code 3 was dropped. MEPS now uses any office-based
+  visit (adults, weighted); the corrected stool-test item is a
+  sensitivity analysis.
+- **Survey design.** `_LLCPWT`, `_STSTR`, `_PSU` are kept; weighted
+  metrics and weighted thresholds are available; bootstrap resamples
+  PSUs within strata with one seed per replicate; bootstrap p-values
+  have the correct floor 2/(B+1).
+- **NHANES** no longer requires SXQ_J (404) and reports case counts
+  with exact CIs.
+- **Benchmark.** Third-party methods are run on the same folds;
+  their selection rates are reported. AIF360 Reweighing is replaced by
+  an equivalent direct implementation; Aequitas (audit only) removed.
+
+### Added
+
+- `08_external_base_rates.py`: OCF with CDC diagnosis rates and the
+  label-bias interpolation (lambda).
+- `07_theory_checks.py`: MLR, score concordance, Theorem 1 condition,
+  Assumption 4, Bayes-optimal rates.
+- `09_figures.py`: figures as TIFF from result CSVs.
+- `ocf.fit_ocf_external`, `ocf.metrics_row` (weighted, with NNS),
+  `ocf.bootstrap_fixed_predictions`, weighted quantile thresholds.
+- `docs/REPRODUCIBILITY.md`, `requirements-lock.txt`, download log
+  with access dates and checksums.
+
+### Removed
+
+- Results and logs produced by the 1.0.0 protocol, IDE files,
+  `docs/SECTION_3_REVISIONS.md`, `scripts/validate_brfss_2023.py`
+  (use `01`/`02 --year 2023`), `scripts/07_verify_mlr.py` (now part of
+  `07_theory_checks.py`).
+
+---
+
 ## [1.0.0] — 2026-05-24
 
 First public release. This version corresponds to the submitted journal
