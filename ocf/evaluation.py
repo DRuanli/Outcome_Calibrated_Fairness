@@ -258,7 +258,17 @@ def fit_ocf_external(
     if c is None:
         if budget is None:
             raise ValueError("give c or budget")
-        c = float(budget) / exp_pi
+        # Solve sum_a w_a * min(1, c * pi_a) = budget (groups capped at
+        # rho = 1 pass their excess budget to the others).
+        def agg(cc: float) -> float:
+            return sum(share[g] * min(1.0, cc * pi[g]) for g in groups)
+        lo, hi = 0.0, float(budget) / exp_pi
+        while agg(hi) < float(budget) and hi < 1e6:
+            hi *= 2
+        for _ in range(100):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if agg(mid) < float(budget) else (lo, mid)
+        c = hi
     target = {g: _safe_clip(c * pi[g]) for g in groups}
     thresholds = {
         g: _weighted_quantile_threshold(
@@ -268,7 +278,7 @@ def fit_ocf_external(
     }
     return OCFResult(
         thresholds=thresholds, c=float(c), pi_hat=pi, target_rho=target,
-        target_aggregate_rate=float(c * exp_pi),
+        target_aggregate_rate=float(sum(share[g] * target[g] for g in groups)),
     )
 
 

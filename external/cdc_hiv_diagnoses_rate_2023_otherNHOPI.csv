@@ -1,0 +1,14 @@
+# HIV diagnoses per 100,000 persons aged >=13 years, United States, 2023.
+# Source: CDC. Diagnoses, Deaths, and Prevalence of HIV in the United States and
+#   6 Territories and Freely Associated States, 2023: Figures. Figure "HIV diagnoses,
+#   by selected characteristics, 2023 - United States" (Total rate 13.7).
+#   https://stacks.cdc.gov/view/cdc/177771 (file cdc_177771_DS1.pdf, page 6). Accessed 07/12/2026.
+# Mapping to BRFSS _IMPRACE groups: Other_NH uses the Multiracial rate (18.7);
+#   the NHOPI rate (10.1) is used in the sensitivity file cdc_hiv_diagnoses_rate_2023_otherNHOPI.csv.
+group,rate,source_label
+White_NH,5.2,White
+Black_NH,41.9,Black/African American
+Hispanic,25.2,Hispanic/Latino
+Asian_NH,4.6,Asian
+AIAN_NH,9.8,American Indian/Alaska Native
+Other_NH,10.1,Native Hawaiian/other Pacific Islander
