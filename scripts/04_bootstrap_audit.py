@@ -16,7 +16,8 @@ Outputs
 -------
 bootstrap_<model>_raw.csv        metrics per replicate (b = -1: point estimate)
 bootstrap_<model>_summary.csv    point estimate and 95% percentile CI
-bootstrap_<model>_contrasts.csv  OCF minus each comparator, with CI and
+bootstrap_<model>_contrasts.csv  OCF minus each comparator and DP/EO/Calibration
+                                 minus Unmitigated (all group TPRs), with CI and
                                  two-sided bootstrap p (floor 2/(B+1))
 
 Usage
@@ -100,18 +101,22 @@ def main() -> int:
                          "ci_low": lo, "ci_high": hi})
     pd.DataFrame(summ).to_csv(res / f"bootstrap_{tag}_summary.csv", index=False)
 
-    contrast_metrics = CONTRAST_METRICS + [f"TPR_{high}", f"rho_{high}", f"NNS_{high}"]
+    contrast_metrics = CONTRAST_METRICS + [f"TPR_{g}" for g in groups] + \
+        [f"rho_{high}", f"NNS_{high}"]
+    contrast_metrics = [c for c in dict.fromkeys(contrast_metrics) if c in raw.columns]
     wide = {m: reps[reps["method"] == m].set_index("bootstrap_id") for m in methods}
+    pairs = [("OCF", m) for m in methods if m != "OCF"] if "OCF" in methods else []
+    pairs += [(m, "Unmitigated") for m in ("DP", "EO", "Calibration")
+              if m in methods and "Unmitigated" in methods]
     con = []
-    if "OCF" in methods:
-        for comp in [m for m in methods if m != "OCF"]:
-            for c in contrast_metrics:
-                d = (wide["OCF"][c] - wide[comp][c]).to_numpy()
-                lo, hi = percentile_ci(d)
-                con.append({"contrast": f"OCF - {comp}", "metric": c,
-                            "estimate": point.loc["OCF", c] - point.loc[comp, c],
-                            "ci_low": lo, "ci_high": hi, "p_boot": bootstrap_p_value(d),
-                            "B": len(d)})
+    for lhs, rhs in pairs:
+        for c in contrast_metrics:
+            d = (wide[lhs][c] - wide[rhs][c]).to_numpy()
+            lo, hi = percentile_ci(d)
+            con.append({"contrast": f"{lhs} - {rhs}", "metric": c,
+                        "estimate": point.loc[lhs, c] - point.loc[rhs, c],
+                        "ci_low": lo, "ci_high": hi, "p_boot": bootstrap_p_value(d),
+                        "B": len(d)})
     con = pd.DataFrame(con)
     con.to_csv(res / f"bootstrap_{tag}_contrasts.csv", index=False)
     if len(con):

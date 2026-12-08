@@ -3,7 +3,8 @@
 # Re-uses the saved nested cross-fitted scores (no model retraining) and
 #  1. rebuilds decisions so the weighted analysis uses post-processors fitted
 #     with survey weights (preds_<model>_weighted.parquet), then re-runs the
-#     weighted design bootstrap;
+#     design bootstrap (both versions; contrasts now include DP/EO/Calibration
+#     minus Unmitigated and every group's TPR);
 #  1b. writes group-specific calibration of the original scores (step 10);
 #  2. re-runs the external base-rate / label-bias analysis with distinct output
 #     names for the main and the Other=NHOPI variant.
@@ -22,7 +23,9 @@ for Y in 2024 2023; do
   R=results_$Y; D="$DATA/brfss_${Y}_clean.parquet"
   if [[ $Y == 2024 ]]; then M="$MODELS"; else M="$MAIN_MODEL"; fi
   run patch_03_audit_$Y python3 scripts/03_train_and_audit.py --data "$D" --out-dir $R --models $M --repeats "$REPEATS" --reuse-scores
-  run patch_04_bootstrap_${Y}_weighted python3 scripts/04_bootstrap_audit.py --data "$D" --results-dir $R --model $MAIN_MODEL --n-bootstrap "$N_BOOT" --weighted
+  for W in "" "--weighted"; do
+    run patch_04_bootstrap_${Y}${W} python3 scripts/04_bootstrap_audit.py --data "$D" --results-dir $R --model $MAIN_MODEL --n-bootstrap "$N_BOOT" $W
+  done
   run patch_10_calibration_$Y python3 scripts/10_group_calibration.py --data "$D" --results-dir $R
   run patch_08_external_$Y python3 scripts/08_external_base_rates.py --data "$D" --results-dir $R --model $MAIN_MODEL --external "$EXTERNAL"
 done
