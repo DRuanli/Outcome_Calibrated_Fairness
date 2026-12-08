@@ -46,7 +46,8 @@ def fig_groups(res: Path, model: str, out: Path) -> None:
         print(f"  skip Fig1: {p} missing")
         return
     s = pd.read_csv(p)
-    groups = sorted({m.split("_", 1)[1] for m in s["metric"] if m.startswith("pi_")})
+    pis = s[s["metric"].str.startswith("pi_")].groupby("metric")["estimate"].first()
+    groups = [m.split("_", 1)[1] for m in pis.sort_values(ascending=False).index]  # by base rate
     fig, axes = plt.subplots(1, 2, figsize=(7.5, 3.6), sharey=False)
     for ax, kind in zip(axes, ["rho", "TPR"]):
         for i, m in enumerate([m for m in METHODS if m in set(s["method"])]):
