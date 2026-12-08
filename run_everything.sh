@@ -45,6 +45,7 @@ for Y in 2024 2023; do
   done
   run 05_c_$Y python3 scripts/05_sensitivity_c.py --data "$D" --results-dir $R --model $MAIN_MODEL
   run 07_theory_$Y python3 scripts/07_theory_checks.py --data "$D" --results-dir $R
+  run 10_calibration_$Y python3 scripts/10_group_calibration.py --data "$D" --results-dir $R
   run 08_external_$Y python3 scripts/08_external_base_rates.py --data "$D" --results-dir $R --model $MAIN_MODEL --external "$EXTERNAL"
 done
 run 06_benchmark python3 scripts/06_benchmark_libraries.py --data "$DATA/brfss_2024_clean.parquet" --results-dir results_2024 --model $MAIN_MODEL

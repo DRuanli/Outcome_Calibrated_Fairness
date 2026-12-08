@@ -20,6 +20,7 @@ synth: $(SYNTH)
 	$(PY) scripts/05_sensitivity_c.py --data $(SYNTH) --results-dir results_synth --model XGBoost --n-c 5
 	$(PY) scripts/06_benchmark_libraries.py --data $(SYNTH) --results-dir results_synth --model XGBoost --inner-folds 3
 	$(PY) scripts/07_theory_checks.py --data $(SYNTH) --results-dir results_synth
+	$(PY) scripts/10_group_calibration.py --data $(SYNTH) --results-dir results_synth
 	$(PY) scripts/08_external_base_rates.py --data $(SYNTH) --results-dir results_synth --model XGBoost --external external/cdc_hiv_diagnoses_rate_2023.csv --n-lambda 3
 	$(PY) scripts/09_figures.py --results-dir results_synth --model XGBoost --out-dir results_synth/figures
 

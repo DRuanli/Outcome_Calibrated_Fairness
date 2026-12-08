@@ -37,6 +37,7 @@ comparable with the revised ones.
 | Table 4 (third-party methods) | `06_benchmark_libraries.py` | `benchmark_<model>.csv`, `_folds.csv`, `_metric_crosscheck.csv` |
 | Assumption checks (MLR, concordance, Assumption 4, Bayes rates) | `07_theory_checks.py` | `theory_*.csv` |
 | External base rates and label-bias analysis (lambda) | `08_external_base_rates.py [--tag nhopi]` | `external_lambda_<model>[_nhopi].csv` |
+| Group-specific calibration of the original scores (Editor 2, R1.3) | `10_group_calibration.py` | `group_calibration.csv`, `group_calibration_bins.csv` |
 | BRFSS 2023 replication | steps 03-08 with `--data data/brfss_2023_clean.parquet` | `results_2023/` |
 | Figures 1-3 | `09_figures.py` | `figures/Fig*.tif` |
 
