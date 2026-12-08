@@ -1,0 +1,8 @@
+  model  weighted    group      n  observed  expected    citl  oe_ratio  cal_intercept  cal_slope    ece
+XGBoost     False  Overall 382987    0.3485    0.3486 -0.0000    0.9999        -0.0192     0.9663 0.0038
+XGBoost     False  AIAN_NH   6128    0.4461    0.3781  0.0681    1.1800         0.2036     0.7759 0.0694
+XGBoost     False Asian_NH  10796    0.2458    0.3848 -0.1390    0.6388        -0.8024     0.7308 0.1390
+XGBoost     False Black_NH  29338    0.5335    0.4028  0.1306    1.3243         0.5614     0.9139 0.1306
+XGBoost     False Hispanic  38467    0.4605    0.4185  0.0421    1.1005         0.1432     0.8513 0.0423
+XGBoost     False Other_NH  14221    0.4365    0.3975  0.0390    1.0982         0.1045     0.8119 0.0424
+XGBoost     False White_NH 284037    0.3117    0.3290 -0.0174    0.9472        -0.1101     0.9673 0.0174

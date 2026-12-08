@@ -1,0 +1,23 @@
+[bootstrap] XGBoost: n=382,987, B=1000, design=PSU within _STSTR, weighted=False, high-burden=Black_NH
+                 contrast       metric  estimate  ci_low  ci_high  p_boot    B
+        OCF - Unmitigated     accuracy    0.0010  0.0004   0.0015   0.002 1000
+        OCF - Unmitigated    TPR_range    0.1116  0.0908   0.1334   0.002 1000
+        OCF - Unmitigated TPR_Black_NH    0.0514  0.0480   0.0550   0.002 1000
+                 OCF - DP     accuracy    0.0103  0.0096   0.0111   0.002 1000
+                 OCF - DP    TPR_range    0.2310  0.2040   0.2481   0.002 1000
+                 OCF - DP TPR_Black_NH    0.1902  0.1840   0.1965   0.002 1000
+                 OCF - EO     accuracy    0.0469  0.0457   0.0481   0.002 1000
+                 OCF - EO    TPR_range    0.2074  0.1903   0.2245   0.002 1000
+                 OCF - EO TPR_Black_NH   -0.0063 -0.0091  -0.0034   0.002 1000
+        OCF - Calibration     accuracy   -0.0059 -0.0068  -0.0050   0.002 1000
+        OCF - Calibration    TPR_range   -0.4384 -0.4563  -0.4206   0.002 1000
+        OCF - Calibration TPR_Black_NH   -0.1901 -0.1960  -0.1843   0.002 1000
+         DP - Unmitigated     accuracy   -0.0093 -0.0102  -0.0085   0.002 1000
+         DP - Unmitigated    TPR_range   -0.1193 -0.1284  -0.0970   0.002 1000
+         DP - Unmitigated TPR_Black_NH   -0.1388 -0.1441  -0.1333   0.002 1000
+         EO - Unmitigated     accuracy   -0.0459 -0.0471  -0.0447   0.002 1000
+         EO - Unmitigated    TPR_range   -0.0958 -0.1159  -0.0753   0.002 1000
+         EO - Unmitigated TPR_Black_NH    0.0577  0.0539   0.0618   0.002 1000
+Calibration - Unmitigated     accuracy    0.0069  0.0060   0.0077   0.002 1000
+Calibration - Unmitigated    TPR_range    0.5500  0.5351   0.5641   0.002 1000
+Calibration - Unmitigated TPR_Black_NH    0.2415  0.2352   0.2481   0.002 1000

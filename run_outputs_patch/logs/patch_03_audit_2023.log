@@ -1,0 +1,23 @@
+[data] ./data/brfss_2023_clean.parquet: n=382,987, predictors=15
+   AIAN_NH      n=   6,128  pi=0.4461
+   Asian_NH     n=  10,796  pi=0.2458
+   Black_NH     n=  29,338  pi=0.5335
+   Hispanic     n=  38,467  pi=0.4605
+   Other_NH     n=  14,221  pi=0.4365
+   White_NH     n= 284,037  pi=0.3117
+[XGBoost] reusing results_2023/scores_XGBoost.parquet
+[XGBoost] done in 34s
+
+Headline (unweighted, mean over folds):
+  model           method  weighted  accuracy_mean  selection_rate_mean  rho_Black_NH_mean  TPR_Black_NH_mean  NNS_Black_NH_mean  TPR_range_mean  DPD_mean  EOD_mean  OCF_violation_mean
+XGBoost      Calibration     False         0.6783               0.3491             0.7528             0.8499             1.6600          0.7357    0.6893    0.7357              0.3746
+XGBoost Calibration_t0.5     False         0.6938               0.1952             0.5569             0.6796             1.5349          0.6672    0.5500    0.6672              0.3203
+XGBoost               DP     False         0.6620               0.3482             0.3488             0.4696             1.3928          0.0841    0.0165    0.0993              0.2412
+XGBoost               EO     False         0.6255               0.4878             0.5410             0.6662             1.5217          0.0948    0.0993    0.0948              0.2463
+XGBoost              OCF     False         0.6724               0.3483             0.5336             0.6599             1.5158          0.2983    0.2910    0.2983              0.0309
+XGBoost      Unmitigated     False         0.6714               0.3491             0.4801             0.6084             1.4793          0.1865    0.2320    0.2047              0.3122
+
+AUROC by model:
+           mean    std
+model                 
+XGBoost  0.6973  0.003

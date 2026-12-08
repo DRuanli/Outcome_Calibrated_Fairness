@@ -1,0 +1,2 @@
+model,a_star,sup_F_astar_minus_F,share_of_grid_violated,rho_bar,rho_astar_unmitigated,theorem1_condition_holds
+XGBoost,Black_NH,-0.0007724113490834572,0.0,0.34852880123868435,0.4796168791328652,True
