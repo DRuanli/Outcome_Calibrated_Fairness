@@ -1,0 +1,43 @@
+{
+  "year": 2023,
+  "sources": {
+    "target": "HIVTST7",
+    "race": "_IMPRACE",
+    "sex": "SEXVAR",
+    "age": "_AGEG5YR",
+    "education": "EDUCA",
+    "income": "INCOME3",
+    "marital": "MARITAL",
+    "state": "_STATE",
+    "metro": "_METSTAT",
+    "insurance": "_HLTHPL1",
+    "provider": "PERSDOC3",
+    "cost": "MEDCOST1",
+    "binge": "_RFBING6",
+    "smoke": "_RFSMOK3",
+    "heavy": "_RFDRHV8",
+    "genhlth": "GENHLTH",
+    "diabetes": "DIABETE4",
+    "weight": "_LLCPWT",
+    "strata": "_STSTR",
+    "psu": "_PSU",
+    "somale": "SOMALE"
+  },
+  "predictors": [
+    "male",
+    "has_insurance",
+    "regular_provider",
+    "cost_barrier",
+    "binge_drink",
+    "current_smoker",
+    "heavy_drink",
+    "gen_health",
+    "diabetes",
+    "metro",
+    "age_group",
+    "education",
+    "income",
+    "marital",
+    "region"
+  ]
+}

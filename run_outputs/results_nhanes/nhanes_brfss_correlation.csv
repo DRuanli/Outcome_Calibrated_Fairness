@@ -1,0 +1,3 @@
+nhanes_rates,groups,k,pearson_r,pearson_perm_p,spearman_rho,spearman_perm_p
+weighted,Asian_NH;Black_NH;Hispanic;Other_NH;White_NH,5,0.6429695817259063,0.25833333333333336,0.49999999999999994,0.45
+unweighted,Asian_NH;Black_NH;Hispanic;Other_NH;White_NH,5,0.7135886476782336,0.18333333333333332,0.7,0.23333333333333334

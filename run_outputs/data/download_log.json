@@ -1,0 +1,39 @@
+[
+  {
+    "dataset": "BRFSS 2024 LLCP",
+    "url": "https://www.cdc.gov/brfss/annual_data/2024/files/LLCP2024XPT.zip",
+    "source": "manual",
+    "accessed_utc": "2026-12-07",
+    "zip_bytes": 83007956,
+    "zip_sha256": "d33de91a584e866f657d29b1d5b51b5672467286ed22d021e36ee3c7b4d712a4"
+  },
+  {
+    "dataset": "BRFSS 2023 LLCP",
+    "url": "https://www.cdc.gov/brfss/annual_data/2023/files/LLCP2023XPT.zip",
+    "source": "manual",
+    "accessed_utc": "2026-12-07",
+    "zip_bytes": 93237818,
+    "zip_sha256": "d1ab80e4806a1d07bd3e40ec78c971ad9ff920f3ea5f6049780aeaa41ff31f43"
+  },
+  {
+    "dataset": "NHANES 2017-2018 DEMO_J",
+    "url": "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/DEMO_J.xpt",
+    "source": "manual",
+    "accessed_utc": "2026-12-07",
+    "sha256": "c0b46e0345ea19404928656277c8b0d10b0cca348a9b2fe4fc3c67e8b7ee73ec"
+  },
+  {
+    "dataset": "NHANES 2017-2018 HIV_J",
+    "url": "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/HIV_J.xpt",
+    "source": "manual",
+    "accessed_utc": "2026-12-07",
+    "sha256": "0b1da4ebec86aef55149b685f10cbc38ef614e44129a9140edd1e047f51edb08"
+  },
+  {
+    "dataset": "MEPS 2022 HC-243",
+    "url": "https://meps.ahrq.gov/mepsweb/data_files/pufs/h243/h243v9.zip",
+    "source": "manual",
+    "accessed_utc": "2026-12-07",
+    "zip_sha256": "a9ac1bf60043f1764627706f87b0076cb53ca1b16ea04fda361ddc3bd95750f0"
+  }
+]

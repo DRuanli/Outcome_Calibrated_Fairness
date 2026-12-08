@@ -1,0 +1,5 @@
+step,n
+all persons in file,22431
+adults >= 18 with positive person weight,17573
+"  of whom SAQ respondents with ADBLDS42 in {1,2,3}",6374
+"  original analysis (codes 1 vs 2 only, unweighted)",1654
