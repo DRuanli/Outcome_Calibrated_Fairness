@@ -23,7 +23,7 @@ script. See ``data/external_base_rates_TEMPLATE.csv``.
 
 Outputs
 -------
-external_lambda_<model>.csv   per lambda: allocation by group, TPR and
+external_lambda_<model>[_<tag>].csv   per lambda: allocation by group, TPR and
                               accuracy against BRFSS labels, mean over folds
 
 Usage
@@ -56,6 +56,8 @@ def main() -> int:
     ap.add_argument("--protected", default="race_eth")
     ap.add_argument("--weighted", action="store_true")
     ap.add_argument("--sample-frac", type=float, default=1.0)
+    ap.add_argument("--tag", default="",
+                    help="suffix for the output file, e.g. 'nhopi' for a variant external file")
     args = ap.parse_args()
 
     res = Path(args.results_dir)
@@ -99,7 +101,7 @@ def main() -> int:
     num = [c for c in det.columns if c not in ("method", "lam", "fold")
            and pd.api.types.is_numeric_dtype(det[c])]
     summ = det.groupby("lam")[num].mean().reset_index()
-    tag = f"{args.model}{'_weighted' if args.weighted else ''}"
+    tag = f"{args.model}{'_weighted' if args.weighted else ''}{'_' + args.tag if args.tag else ''}"
     summ.to_csv(res / f"external_lambda_{tag}.csv", index=False)
     show = ["lam", "accuracy", "selection_rate"] + [f"rho_{g}" for g in groups] + \
            [f"TPR_{g}" for g in groups]

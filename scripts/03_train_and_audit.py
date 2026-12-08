@@ -12,7 +12,8 @@ is whatever its LP solution implies and is reported.
 Outputs (in --out-dir)
 ----------------------
 scores_<model>.parquet   long-form fitting/evaluation scores (re-used by 04-09)
-preds_<model>.parquet    pooled out-of-fold decisions per repeat
+preds_<model>.parquet    pooled out-of-fold decisions per repeat (unweighted fit)
+preds_<model>_weighted.parquet  same, post-processors fitted with survey weights
 fold_metrics.csv         one row per model x method x repeat x fold x weighting
 pooled_metrics.csv       metrics of pooled out-of-fold decisions per repeat
 summary.csv              mean and SD over folds and repeats
@@ -84,7 +85,7 @@ def main() -> int:
             disc_rows.append({"model": model, "repeat": r, "fold": k,
                               "auroc": roc_auc_score(y[eid], es),
                               "brier": brier_score_loss(y[eid], es)})
-        pred_frames = []
+        pred_frames = {False: [], True: []}
         for weighted in weighted_runs:
             rows, preds, order = cross_fitted_audit(
                 df, scores, protected=args.protected, weighted=weighted, seed=args.seed)
@@ -98,13 +99,15 @@ def main() -> int:
             pm = pooled_metrics(df, preds, order, protected=args.protected, weighted=weighted)
             pm["model"] = model
             pooled_rows.append(pm)
-            if not weighted:
-                for r in preds:
-                    fr = pd.DataFrame({"repeat": r, "row_id": order[r]})
-                    for m, yh in preds[r].items():
-                        fr[m] = yh.astype(np.int8)
-                    pred_frames.append(fr)
-        pd.concat(pred_frames, ignore_index=True).to_parquet(out / f"preds_{model}.parquet", index=False)
+            for r in preds:
+                fr = pd.DataFrame({"repeat": r, "row_id": order[r]})
+                for m, yh in preds[r].items():
+                    fr[m] = yh.astype(np.int8)
+                pred_frames[weighted].append(fr)
+        for weighted, frames in pred_frames.items():
+            if frames:
+                name = f"preds_{model}{'_weighted' if weighted else ''}.parquet"
+                pd.concat(frames, ignore_index=True).to_parquet(out / name, index=False)
         print(f"[{model}] done in {time.time() - t0:.0f}s")
 
     folds = pd.concat(fold_rows, ignore_index=True)

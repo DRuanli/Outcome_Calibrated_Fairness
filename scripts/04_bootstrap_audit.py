@@ -51,14 +51,19 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20260101)
     ap.add_argument("--protected", default="race_eth")
     ap.add_argument("--weighted", action="store_true",
-                    help="survey-weighted metrics (requires _LLCPWT)")
+                    help="survey-weighted fit and metrics (uses preds_<model>_weighted.parquet; requires _LLCPWT)")
     ap.add_argument("--sample-frac", type=float, default=1.0,
                     help="must equal the value used in 03")
     args = ap.parse_args()
 
     res = Path(args.results_dir)
     df = load_analytic(args.data, args.protected, args.sample_frac)
-    preds = pd.read_parquet(res / f"preds_{args.model}.parquet")
+    # Weighted analysis: decisions from post-processors fitted with survey
+    # weights (03 writes them separately), evaluated with survey weights.
+    ppath = res / f"preds_{args.model}{'_weighted' if args.weighted else ''}.parquet"
+    if not ppath.exists():
+        raise SystemExit(f"{ppath} not found; run 03_train_and_audit.py first")
+    preds = pd.read_parquet(ppath)
     preds = preds[preds["repeat"] == args.repeat]
     ids = preds["row_id"].to_numpy()
     methods = [c for c in preds.columns if c not in ("repeat", "row_id")]

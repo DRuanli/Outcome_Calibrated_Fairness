@@ -11,6 +11,12 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed (these change reported results)
 
+- **Weighted bootstrap used unweighted decisions.** `04 --weighted` now
+  reads `preds_<model>_weighted.parquet` (post-processors fitted with survey
+  weights) instead of re-weighting the unweighted-fit decisions.
+- **Step 08 output collision.** The Other=NHOPI variant overwrote the main
+  external-rate results; it now writes `external_lambda_<model>_nhopi.csv`.
+
 - **Evaluation leakage.** Post-processing thresholds and base rates were
   fitted on the same data used to evaluate them (Tables 2-3), and the
   library benchmark (Table 4) fitted them on in-sample training scores.

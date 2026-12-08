@@ -32,11 +32,11 @@ comparable with the revised ones.
 | Table 1 MEPS column (any office visit) and S1 sensitivity (home stool test) | `validate_meps.py` | `results_meps/*.csv` |
 | Table 2 (4 models x 5 methods, mean/SD over folds) | `03_train_and_audit.py` | `results_2024/summary.csv`, `headline_table.csv`, `pooled_metrics.csv` |
 | AUROC / Brier | `03_train_and_audit.py` | `results_2024/discrimination.csv` |
-| Table 3 (bootstrap CIs and OCF contrasts) | `04_bootstrap_audit.py [--weighted]` | `bootstrap_<model>[_weighted]_{summary,contrasts}.csv` |
+| Table 3 (bootstrap CIs and OCF contrasts; `--weighted` uses decisions from weight-fitted post-processors) | `04_bootstrap_audit.py [--weighted]` | `bootstrap_<model>[_weighted]_{summary,contrasts}.csv` |
 | Sensitivity to c (budget-matched) | `05_sensitivity_c.py` | `sensitivity_c_<model>.csv` |
 | Table 4 (third-party methods) | `06_benchmark_libraries.py` | `benchmark_<model>.csv`, `_folds.csv`, `_metric_crosscheck.csv` |
 | Assumption checks (MLR, concordance, Assumption 4, Bayes rates) | `07_theory_checks.py` | `theory_*.csv` |
-| External base rates and label-bias analysis (lambda) | `08_external_base_rates.py` | `external_lambda_<model>.csv` |
+| External base rates and label-bias analysis (lambda) | `08_external_base_rates.py [--tag nhopi]` | `external_lambda_<model>[_nhopi].csv` |
 | BRFSS 2023 replication | steps 03-08 with `--data data/brfss_2023_clean.parquet` | `results_2023/` |
 | Figures 1-3 | `09_figures.py` | `figures/Fig*.tif` |
 
@@ -78,3 +78,9 @@ records the versions actually used in `logs/environment.txt`.
 
 Model seeds are `42 + repeat`; inner folds use `seed * 1000 + fold`;
 bootstrap replicate *b* uses `default_rng(20260101 + b)`.
+
+## Patch rerun (after the 07/12/2026 run)
+
+`bash rerun_patch_r1.sh` re-uses the saved scores (no retraining), writes
+`preds_<model>_weighted.parquet`, re-runs the weighted bootstrap and step 08
+with separate output files for the main and the Other=NHOPI external rates.

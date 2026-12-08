@@ -48,7 +48,7 @@ for Y in 2024 2023; do
   run 08_external_$Y python3 scripts/08_external_base_rates.py --data "$D" --results-dir $R --model $MAIN_MODEL --external "$EXTERNAL"
 done
 run 06_benchmark python3 scripts/06_benchmark_libraries.py --data "$DATA/brfss_2024_clean.parquet" --results-dir results_2024 --model $MAIN_MODEL
-run 08_external_nhopi python3 scripts/08_external_base_rates.py --data "$DATA/brfss_2024_clean.parquet" --results-dir results_2024 --model $MAIN_MODEL --external external/cdc_hiv_diagnoses_rate_2023_otherNHOPI.csv
+run 08_external_nhopi python3 scripts/08_external_base_rates.py --data "$DATA/brfss_2024_clean.parquet" --results-dir results_2024 --model $MAIN_MODEL --external external/cdc_hiv_diagnoses_rate_2023_otherNHOPI.csv --tag nhopi
 run nhanes python3 scripts/validate_nhanes.py --data-dir "$DATA" --out-dir results_nhanes --brfss "$DATA/brfss_2024_clean.parquet"
 run meps python3 scripts/validate_meps.py --data-dir "$DATA" --out-dir results_meps
 run 09_figures python3 scripts/09_figures.py --results-dir results_2024 --model $MAIN_MODEL --out-dir figures
